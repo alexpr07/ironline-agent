@@ -8,6 +8,33 @@ The open-source Linux agent and Node.js middleware for [IronLine](https://ironli
 
 The hosted control plane is not part of this repository.
 
+## Install
+
+Create an account in the [IronLine console](https://ironline.omegaconceptsdesign.com/app) and enroll a server to get its token.
+
+**Prebuilt agent (recommended).** Replace `YOUR_IP` with your own IP or CIDR:
+
+```bash
+curl -fsSL https://ironline.omegaconceptsdesign.com/install.sh | sudo bash -s -- --allow 'YOUR_IP'
+```
+
+**From source.** Needs Go 1.27.5 or newer, nftables, and systemd:
+
+```bash
+git clone https://github.com/alexpr07/ironline-agent.git
+cd ironline-agent/agent
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o ironline-agent .
+sudo bash install.sh ./ironline-agent
+```
+
+A source install starts with an empty allowlist, and Enforce stays in Monitor until you set one. Add a trusted address to `IRONLINE_ALLOW` in `/etc/ironline/config`, then run `sudo systemctl restart ironline`.
+
+**Node.js middleware.** This connects your app to the local WAF. It does not install the agent:
+
+```bash
+npm install ironline-waf
+```
+
 ## See exactly what the agent sends
 
     ironline-agent --print-sample

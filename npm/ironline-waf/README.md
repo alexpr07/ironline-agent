@@ -1,5 +1,13 @@
 # ironline-waf
 
+Node.js middleware for the [IronLine](https://ironline.omegaconceptsdesign.com) Local WAF, plus a Threat Intelligence API client.
+
+```bash
+npm install ironline-waf
+```
+
+The middleware needs the [IronLine agent](https://github.com/alexpr07/ironline-agent) running on the same server.
+
 For small form, JSON, or plain-text request bodies, put the middleware **after** your
 framework's bounded body parser and **before** route handlers. Supply the exact
 raw `Buffer` as `req.rawBody` or with `getBody(req)`, such as a buffer captured in
