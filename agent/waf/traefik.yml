@@ -1,0 +1,9 @@
+http:
+  middlewares:
+    ironline:
+      forwardAuth:
+        address: "http://127.0.0.1:9100/check"
+        trustForwardHeader: false
+        authRequestHeaders:
+          - User-Agent
+  # Add `ironline` to the protected router's middlewares list.

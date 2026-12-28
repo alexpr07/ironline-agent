@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+)
+
+var sets = []string{"in4", "in6", "out4", "out6"}
+
+type nft struct {
+	run func(context.Context, string, ...string) error
+}
+
+func newNFT() nft {
+	return nft{func(ctx context.Context, script string, args ...string) error {
+		call, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(call, "nft", args...)
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		cmd.Stdin = strings.NewReader(script)
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("nft: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+		return nil
+	}}
+}
+
+const table = `table inet ironline {
+  set in4 { type ipv4_addr; flags timeout; size 256; }
+  set in6 { type ipv6_addr; flags timeout; size 256; }
+  set out4 { type ipv4_addr; flags timeout; size 256; }
+  set out6 { type ipv6_addr; flags timeout; size 256; }
+%s
+  chain inbound {
+    type filter hook input priority filter - 5; policy accept;
+%s    ct state new meta l4proto { tcp, udp } limit rate 200/second burst 200 packets log prefix "ironline:v1:in "
+%s  }
+  chain outbound {
+    type filter hook output priority -5; policy accept;
+%s    ct state new meta l4proto { tcp, udp } limit rate 200/second burst 200 packets log prefix "ironline:v1:out "
+  }
+  chain forwarded {
+    type filter hook forward priority -5; policy accept;
+    ct direction original ct status dnat jump published
+  }
+  chain published {
+%s    ct state new meta l4proto { tcp, udp } limit rate 200/second burst 200 packets log prefix "ironline:v1:in "
+  }
+}
+`
+
+func subnetRules(policy remotePolicy, allow []netip.Prefix, controls []netip.Addr) []networkRule {
+	var rules []networkRule
+	for _, prefix := range policy.SharedSubnets {
+		if slices.ContainsFunc(allow, prefix.Overlaps) ||
+			slices.ContainsFunc(controls, func(ip netip.Addr) bool { return prefix.Contains(ip.Unmap()) }) ||
+			slices.ContainsFunc(policy.Rules, func(rule networkRule) bool {
+				return rule.Action == "allow" && prefix.Overlaps(rule.Prefix)
+			}) {
+			continue
+		}
+		rules = append(rules, networkRule{prefix, "deny", "in"})
+	}
+	return rules
+}
+
+func ruleset(enforce bool, allow []netip.Prefix, custom ...networkRule) string {
+	if !enforce {
+		return fmt.Sprintf(table, "", "", "", "", "")
+	}
+	var extra, inbound, outbound strings.Builder
+	inbound.WriteString("    meta l4proto tcp ct state invalid drop\n    iifname \"lo\" return\n")
+	outbound.WriteString("    oifname \"lo\" return\n")
+	entries := append([]networkRule(nil), custom...)
+	for _, prefix := range allow {
+		entries = append(entries, networkRule{prefix, "allow", "both"})
+	}
+	for _, family := range []int{4, 6} {
+		fmt.Fprintf(&extra, "  set flood%d { type ipv%d_addr . inet_service; flags dynamic,timeout; timeout 30s; size 16384; }\n", family, family)
+	}
+	for _, action := range []string{"allow", "deny"} {
+		verdict := "return"
+		if action == "deny" {
+			verdict = "drop"
+		}
+		for _, dir := range []string{"in", "out"} {
+			target, suffix, field := &inbound, "", "saddr"
+			if dir == "out" {
+				target, suffix, field = &outbound, "out", "daddr"
+			}
+			for _, family := range []int{4, 6} {
+				var prefixes []string
+				for _, item := range entries {
+					if item.Action == action && (item.Direction == "both" || item.Direction == dir) &&
+						item.Prefix.Addr().Is4() == (family == 4) {
+						prefixes = append(prefixes, item.Prefix.String())
+					}
+				}
+				if len(prefixes) == 0 {
+					continue
+				}
+				name, protocol := fmt.Sprintf("%s%s%d", action, suffix, family), "ip"
+				if family == 6 {
+					protocol = "ip6"
+				}
+				fmt.Fprintf(&extra, "  set %s { type ipv%d_addr; flags interval; auto-merge; elements = { %s }; }\n",
+					name, family, strings.Join(prefixes, ", "))
+				fmt.Fprintf(target, "    %s %s @%s %s\n", protocol, field, name, verdict)
+			}
+		}
+	}
+	extra.WriteString(`  chain inbound_meter {
+    update @flood4 { ip saddr . tcp dport limit rate over 50/second burst 100 packets } counter drop
+    update @flood6 { ip6 saddr . tcp dport limit rate over 50/second burst 100 packets } counter drop
+  }`)
+	inbound.WriteString("    ip saddr @in4 drop\n    ip6 saddr @in6 drop\n")
+	outbound.WriteString("    ip daddr @out4 drop\n    ip6 daddr @out6 drop\n")
+	return fmt.Sprintf(table, extra.String(), inbound.String(),
+		"    ct state new tcp dport { 22, 80, 443 } tcp flags & (syn | ack) == syn jump inbound_meter\n", outbound.String(), inbound.String())
+}
+
+func (n nft) exists(ctx context.Context) (bool, error) {
+	err := n.run(ctx, "", "list", "table", "inet", "ironline")
+	if err == nil {
+		return true, nil
+	}
+	if strings.Contains(err.Error(), "No such file or directory") {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			return false, nil
+		}
+	}
+	return false, err
+}
+
+func (n nft) setup(ctx context.Context, cfg config, custom ...networkRule) error {
+	exists, err := n.exists(ctx)
+	if err != nil {
+		return err
+	}
+	script := ruleset(cfg.enforce, cfg.allow, custom...)
+	if exists {
+		script = "delete table inet ironline\n" + script
+	}
+	return n.run(ctx, script, "-f", "-")
+}
+
+func (n nft) cleanup(ctx context.Context) error {
+	exists, err := n.exists(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	return n.run(ctx, "", "delete", "table", "inet", "ironline")
+}
+
+func (n nft) replace(ctx context.Context, indicators []block) error {
+	var script strings.Builder
+	for _, name := range sets {
+		fmt.Fprintf(&script, "flush set inet ironline %s\n", name)
+	}
+	for _, row := range indicators {
+		script.WriteString(addElement(row))
+	}
+	return n.run(ctx, script.String(), "-f", "-")
+}
+
+func addElement(row block) string {
+	family := 6
+	if row.IP.Is4() {
+		family = 4
+	}
+	return fmt.Sprintf("add element inet ironline %s%d { %s timeout %ds }\n", row.Direction, family, row.IP, row.TTL)
+}
+
+func (n nft) addLocal(ctx context.Context, row block) error {
+	return n.run(ctx, addElement(row), "-f", "-")
+}

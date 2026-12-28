@@ -1,0 +1,460 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+const agentVersion = "0.5.4"
+
+func hostIdentity(raw, token string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if !machinePattern.MatchString(id) || id == strings.Repeat("0", 32) {
+		return "", errors.New("valid /etc/machine-id is required")
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte("ironline-host-v1:"+token+":"+id))), nil
+}
+
+type config struct {
+	origin      *url.URL
+	token, host string
+	enforce     bool
+	allow       []netip.Prefix
+	wafListen   string
+	wafGroup    string
+	scanPaths   []string
+}
+
+func loadConfig() (config, error) {
+	origin, err := url.Parse(os.Getenv("IRONLINE_URL"))
+	if err != nil || origin.Hostname() == "" || origin.User != nil || (origin.Path != "" && origin.Path != "/") ||
+		origin.RawQuery != "" || origin.ForceQuery || origin.Fragment != "" ||
+		(origin.Scheme != "https" && !(origin.Scheme == "http" && origin.Hostname() == "127.0.0.1")) {
+		return config{}, errors.New("IRONLINE_URL must be an HTTPS origin (HTTP only for 127.0.0.1)")
+	}
+	origin.Path = ""
+	path := os.Getenv("IRONLINE_TOKEN_FILE")
+	if path == "" {
+		path = filepath.Join(os.Getenv("CREDENTIALS_DIRECTORY"), "agent-token")
+		if os.Getenv("CREDENTIALS_DIRECTORY") == "" {
+			path = "/etc/ironline/token"
+		}
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 128 || info.Mode().Perm()&0077 != 0 {
+		return config{}, errors.New("agent token must be a private regular file")
+	}
+	raw, err := os.ReadFile(path)
+	key := strings.TrimSpace(string(raw))
+	if err != nil || !tokenPattern.MatchString(key) {
+		return config{}, errors.New("agent token missing or invalid")
+	}
+	id, err := os.ReadFile("/etc/machine-id")
+	if err != nil {
+		return config{}, errors.New("read /etc/machine-id before starting IronLine")
+	}
+	host, err := hostIdentity(string(id), key)
+	if err != nil {
+		return config{}, err
+	}
+	cfg := config{origin: origin, token: key, host: host}
+	cfg.scanPaths, err = scanRoots(os.Getenv("IRONLINE_SCAN_PATHS"))
+	if err != nil {
+		return config{}, err
+	}
+	cfg.wafListen = os.Getenv("IRONLINE_WAF_LISTEN")
+	if cfg.wafListen == "" {
+		cfg.wafListen = "/run/ironline/waf.sock"
+	}
+	if !validWAFListen(cfg.wafListen) {
+		return config{}, errors.New("IRONLINE_WAF_LISTEN must be a socket under /run/ironline/ or a literal loopback address and port")
+	}
+	cfg.wafGroup = os.Getenv("IRONLINE_WAF_GROUP")
+	if cfg.wafGroup == "" {
+		cfg.wafGroup = "www-data"
+	}
+	for _, entry := range strings.FieldsFunc(os.Getenv("IRONLINE_ALLOW"), func(r rune) bool { return r == ',' || r == ' ' }) {
+		prefix, err := netip.ParsePrefix(entry)
+		if err != nil {
+			addr, addrErr := netip.ParseAddr(entry)
+			if addrErr != nil || addr.Zone() != "" {
+				return config{}, errors.New("invalid IP or CIDR in IRONLINE_ALLOW")
+			}
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		}
+		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+		}
+		cfg.allow = append(cfg.allow, prefix.Masked())
+	}
+	return cfg, nil
+}
+
+func run(ctx context.Context, cfg config) error {
+	firewall := newNFT()
+	if err := firewall.cleanup(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err := firewall.cleanup(shutdown); err != nil {
+			log.Printf("could not remove IronLine table: %v", err)
+		}
+	}()
+	api := &client{
+		base: cfg.origin.String(), token: cfg.token, host: cfg.host,
+		http: &http.Client{Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}, Transport: &http.Transport{ForceAttemptHTTP2: true}},
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "journalctl", "-k", "-f", "-n", "0", "-o", "cat", "--no-pager", "--quiet")
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	samples := make(chan sample, 256)
+	go func() {
+		scanner := bufio.NewScanner(pipe)
+		for scanner.Scan() {
+			if record, ok := parseSample(scanner.Text()); ok {
+				select {
+				case samples <- record:
+				case <-ctx.Done():
+					break
+				}
+			}
+		}
+		scanErr := scanner.Err()
+		waitErr := cmd.Wait()
+		done <- errors.Join(scanErr, waitErr)
+	}()
+
+	reports := make(chan report, 1)
+	guard := newGuard(cfg)
+	files := make(chan fileFinding, 16)
+	postures := make(chan securityPosture, 1)
+	go watchMalware(ctx, cfg.scanPaths, guard.current, files)
+	go watchPosture(ctx, cfg.scanPaths, postures)
+	go func() {
+		var findings []fileFinding
+		var posture *securityPosture
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case snapshot := <-postures:
+				posture = &snapshot
+			case first := <-files:
+				match := slices.IndexFunc(findings, func(item fileFinding) bool { return item.Path == first.Path && item.Hash == first.Hash })
+				if match >= 0 {
+					findings[match].Quarantined = findings[match].Quarantined || first.Quarantined
+				} else if len(findings) < 16 {
+					findings = append(findings, first)
+				}
+			case data := <-reports:
+				if data.Mode != "off" {
+					if listeners, truncated := snapshotListeners("/proc", os.Readlink); listeners != nil {
+						data.Listeners, data.ListenersTruncated = &listeners, truncated
+					}
+					data.Posture = posture
+					if malwareMode(guard.current()) != "off" {
+						data.Malware = findings[:min(len(findings), 6)]
+					}
+				}
+				if err := api.submit(ctx, data); err != nil {
+					if ctx.Err() == nil {
+						log.Printf("sample upload failed: %v", err)
+					}
+				} else {
+					findings = findings[len(data.Malware):]
+					if data.Posture != nil {
+						posture = nil
+					}
+				}
+			}
+		}
+	}()
+	syncDone := make(chan struct{})
+	fastDone := make(chan struct{})
+	sightings := make(chan sighting, 128)
+	flows := make(chan socketTuple, 128)
+	fastJobs := make(chan fastJob, 32)
+	go tailLogs(ctx, func() bool { return guard.current().mode != "off" }, sightings)
+	go watchProcesses(ctx, flows, sightings)
+	go serveDecoys(ctx, guard, sightings)
+	go serveWAF(ctx, cfg, guard, sightings)
+	go func() {
+		defer close(syncDone)
+		poll(ctx, api, firewall, cfg, guard)
+	}()
+	go func() {
+		defer close(fastDone)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case job := <-fastJobs:
+				guard.fastBlock(ctx, firewall, job)
+			}
+		}
+	}()
+	defer func() { cancel(); <-syncDone; <-fastDone }()
+
+	bucket := newBucket()
+	tracker := make(defenseTracker)
+	var events []defenseEvent
+	observe := func(hit sighting, current profile) {
+		if !current.accepts(hit.event) {
+			return
+		}
+		now := time.Now()
+		event, fast, ok := tracker.observe(hit, now)
+		if !ok {
+			return
+		}
+		if len(events) < 24 {
+			events = append(events, event)
+		}
+		if fast && current.mode == "enforce" {
+			select {
+			case fastJobs <- fastJob{event, now}:
+			default:
+			}
+		}
+	}
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case err := <-done:
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("kernel journal stream ended: %v", err)
+		case item := <-samples:
+			current := guard.current()
+			if current.mode != "off" {
+				bucket.add(item, cfg.allow)
+				if hit, ok := dbSighting(current, item); ok {
+					observe(hit, current)
+				}
+				if hit, ok := smtpSighting(item); ok {
+					observe(hit, current)
+				}
+				if tuple, ok := procCandidate(item); ok && !current.allows(item.ip, item.direction) {
+					select {
+					case flows <- tuple:
+					default:
+					}
+				}
+			}
+		case hit := <-sightings:
+			observe(hit, guard.current())
+		case <-tick.C:
+			actual := guard.current().mode
+			if actual == "off" {
+				bucket = newBucket()
+				events = nil
+				clear(tracker)
+			}
+			data := bucket.report(actual)
+			data.Events = events
+			select {
+			case reports <- data:
+			default:
+				log.Print("sample upload queue full; dropped stale window")
+			}
+			bucket = newBucket()
+			events = nil
+		}
+	}
+}
+
+type firewallState struct {
+	mode    string
+	rules   []networkRule
+	rebuild bool
+	local   map[bucketKey]localBlock
+}
+
+func (s *firewallState) apply(ctx context.Context, firewall nft, cfg config, policy remotePolicy, controls []netip.Addr, elapsed time.Duration) error {
+	if policy.Mode == "enforce" && len(cfg.allow) == 0 {
+		policy.Mode = "monitor"
+	}
+	if policy.Mode == "off" {
+		if s.mode != "off" {
+			if err := firewall.cleanup(ctx); err != nil {
+				return err
+			}
+		}
+		s.mode, s.rules, s.rebuild, s.local = "off", nil, false, nil
+		return nil
+	}
+	var custom []networkRule
+	if policy.Mode == "enforce" {
+		custom = append(custom, policy.Rules...)
+		custom = append(custom, subnetRules(policy, cfg.allow, controls)...)
+		for _, ip := range controls {
+			ip = ip.Unmap()
+			custom = append(custom, networkRule{netip.PrefixFrom(ip, ip.BitLen()), "allow", "out"})
+		}
+		slices.SortFunc(custom, func(a, b networkRule) int {
+			return strings.Compare(a.Action+a.Direction+a.Prefix.String(), b.Action+b.Direction+b.Prefix.String())
+		})
+	}
+	if s.mode != policy.Mode || s.rebuild || !slices.Equal(s.rules, custom) {
+		cfg.enforce = policy.Mode == "enforce"
+		if err := firewall.setup(ctx, cfg, custom...); err != nil {
+			return err
+		}
+		s.mode, s.rules, s.rebuild = policy.Mode, custom, false
+	}
+	if policy.Mode == "enforce" {
+		rows := filterPolicy(policy.Indicators, cfg.allow, controls, elapsed)
+		current := policyProfile(s.mode, cfg, policy, controls, time.Now().Add(25*time.Second))
+		rows = s.mergeLocal(rows, current, time.Now())
+		if err := firewall.replace(ctx, rows); err != nil {
+			s.rebuild = true
+			return err
+		}
+	} else {
+		s.local = nil
+	}
+	return nil
+}
+
+func (s *firewallState) mergeLocal(rows []block, current profile, now time.Time) []block {
+	index := make(map[bucketKey]int, len(rows))
+	for i, row := range rows {
+		index[bucketKey{row.IP, row.Direction}] = i
+	}
+	for key, entry := range s.local {
+		ttl := int(entry.expires.Sub(now) / time.Second)
+		if ttl <= 0 || !current.accepts(entry.event) {
+			delete(s.local, key)
+			continue
+		}
+		if i, ok := index[key]; ok {
+			rows[i].TTL = max(rows[i].TTL, ttl)
+		} else {
+			rows = append(rows, block{key.ip, key.direction, ttl})
+		}
+	}
+	return rows
+}
+
+func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *defenseGuard) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var next time.Time
+	lastMode := "off"
+	for {
+		started := time.Now()
+		if guard.state.mode == "enforce" && !started.Before(guard.lease) {
+			if err := guard.sync(ctx, firewall, cfg, remotePolicy{Mode: "off"}, nil, started); err != nil && ctx.Err() == nil {
+				log.Printf("expired policy cleanup failed: %v", err)
+			}
+		}
+		if !started.Before(next) {
+			next = started.Add(10 * time.Second)
+			deadline := started.Add(9 * time.Second)
+			if guard.state.mode == "enforce" && guard.lease.Before(deadline) {
+				deadline = guard.lease
+			}
+			request, cancel := context.WithDeadline(ctx, deadline)
+			policy, err := api.policy(request)
+			var controls []netip.Addr
+			if err == nil && (policy.Mode == "enforce" && len(cfg.allow) != 0 ||
+				policy.Mode != "off" && (policy.Role == "database" || policy.WAFMode == "enforce")) {
+				controls, err = net.DefaultResolver.LookupNetIP(request, "ip", cfg.origin.Hostname())
+			}
+			if err == nil && policy.Mode == "enforce" && len(cfg.allow) == 0 && lastMode != "monitor" {
+				log.Print("enforce requested but IRONLINE_ALLOW is empty; staying in monitor mode")
+			}
+			if err == nil {
+				err = guard.sync(request, firewall, cfg, policy, controls, started)
+			}
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Printf("policy sync failed: %v", err)
+			}
+		}
+		if current := guard.current().mode; current != lastMode {
+			lastMode = current
+			log.Printf("firewall mode: %s", current)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--version" {
+		fmt.Println("IronLine agent " + agentVersion)
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--print-sample" {
+		if err := json.NewEncoder(os.Stdout).Encode(exampleReport()); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "--restore" {
+		if err := restoreFile(quarantineDir, os.Args[2]); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("Quarantined file restored.")
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--remove-rules" {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if err := newNFT().cleanup(ctx); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg); err != nil {
+		log.Fatal(err)
+	}
+}

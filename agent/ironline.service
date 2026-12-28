@@ -1,0 +1,34 @@
+[Unit]
+Description=IronLine Linux firewall agent
+Wants=network-online.target
+After=network-online.target nftables.service systemd-journald.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/ironline/config
+LoadCredential=agent-token:/etc/ironline/token
+ExecStart=/usr/local/sbin/ironline-agent
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ironline
+ExecStopPost=/usr/local/sbin/ironline-agent --remove-rules
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_CHOWN CAP_FOWNER
+RuntimeDirectory=ironline
+RuntimeDirectoryMode=0755
+SystemCallFilter=~ptrace process_vm_readv process_vm_writev
+ProtectSystem=full
+ReadOnlyPaths=-/var/log -/var/cache -/var/spool
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

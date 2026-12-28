@@ -1,0 +1,223 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"regexp"
+	"time"
+)
+
+var fingerprintPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+type client struct {
+	base, token, host string
+	http              *http.Client
+}
+
+type indicator struct {
+	IP          string `json:"ip"`
+	Direction   string `json:"direction"`
+	Fingerprint string `json:"fingerprint"`
+	Source      string `json:"source"`
+	TTL         int    `json:"ttl"`
+}
+
+func (c *client) request(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, errors.New("invalid control-plane request")
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("X-IronLine-Host", c.host)
+	req.Header.Set("X-IronLine-WAF-Challenge", "1")
+	if path == "/api/agent/policy" {
+		req.Header.Set("X-IronLine-Shared-Threats", "1")
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return nil, errors.New("could not reach the control plane")
+	}
+	return res, nil
+}
+
+func (c *client) submit(ctx context.Context, data report) error {
+	body, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	res, err := c.request(ctx, http.MethodPost, "/api/agent/telemetry", body)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
+	if res.StatusCode != http.StatusAccepted && res.StatusCode != http.StatusOK {
+		return fmt.Errorf("control plane returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+type networkRule struct {
+	Prefix            netip.Prefix
+	Action, Direction string
+}
+
+type remotePolicy struct {
+	Mode          string
+	Role          string
+	Decoys        bool
+	WAFMode       string
+	Malware       string
+	WAFExclusions []string
+	Indicators    []indicator
+	Rules         []networkRule
+	SharedSubnets []netip.Prefix
+	MalwareHashes map[string]struct{}
+}
+
+func (c *client) policy(ctx context.Context) (remotePolicy, error) {
+	res, err := c.request(ctx, http.MethodGet, "/api/agent/policy", nil)
+	if err != nil {
+		return remotePolicy{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusPaymentRequired || res.StatusCode == http.StatusConflict {
+		return remotePolicy{Mode: "off"}, nil
+	}
+	if res.StatusCode != http.StatusOK {
+		return remotePolicy{}, fmt.Errorf("control plane returned HTTP %d", res.StatusCode)
+	}
+	const maxBody = 128 * 1024
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	if err != nil || len(body) > maxBody {
+		return remotePolicy{}, errors.New("invalid policy size")
+	}
+	var policy struct {
+		Entitled      *bool       `json:"entitled"`
+		Mode          string      `json:"desired_mode"`
+		Role          string      `json:"role"`
+		Decoys        bool        `json:"decoy_ports"`
+		WAFMode       string      `json:"waf_mode"`
+		Malware       string      `json:"malware_scan"`
+		WAFExclusions []string    `json:"waf_exclusions"`
+		Indicators    []indicator `json:"indicators"`
+		SharedSubnets []struct {
+			CIDR      string `json:"cidr"`
+			Direction string `json:"direction"`
+			TTL       int    `json:"ttl"`
+		} `json:"shared_subnets"`
+		MalwareHashes []string `json:"malware_hashes"`
+		Rules         []struct {
+			Kind, Action, Direction, Value string
+		} `json:"custom_rules"`
+	}
+	if json.Unmarshal(body, &policy) != nil || policy.Entitled == nil || policy.Indicators == nil ||
+		len(policy.Indicators) > 200 || len(policy.Rules) > 128 || len(policy.SharedSubnets) > 100 || len(policy.MalwareHashes) > 500 ||
+		(!*policy.Entitled && (policy.Mode != "off" || len(policy.Indicators) != 0 || len(policy.Rules) != 0)) ||
+		(policy.Mode == "off" && (len(policy.SharedSubnets) != 0 || len(policy.MalwareHashes) != 0)) {
+		return remotePolicy{}, errors.New("invalid policy response")
+	}
+	if policy.Mode != "off" && policy.Mode != "monitor" && policy.Mode != "enforce" {
+		return remotePolicy{}, errors.New("invalid firewall mode")
+	}
+	if policy.Role == "" {
+		policy.Role = "general"
+	}
+	if policy.Role != "general" && policy.Role != "web" && policy.Role != "database" {
+		return remotePolicy{}, errors.New("invalid server role")
+	}
+	result := remotePolicy{Mode: policy.Mode, Role: policy.Role, Decoys: policy.Decoys && policy.Mode != "off", Indicators: policy.Indicators}
+	if policy.WAFMode == "" {
+		policy.WAFMode = "off"
+	}
+	if policy.WAFMode != "off" && !activeWAF(policy.WAFMode) || len(policy.WAFExclusions) > 24 {
+		return remotePolicy{}, errors.New("invalid WAF policy")
+	}
+	for _, prefix := range policy.WAFExclusions {
+		if !validWAFPrefix(prefix) {
+			return remotePolicy{}, errors.New("invalid WAF exclusion")
+		}
+	}
+	result.WAFMode, result.WAFExclusions = policy.WAFMode, policy.WAFExclusions
+	if policy.Malware == "" {
+		policy.Malware = "off"
+	}
+	switch policy.Malware {
+	case "off", "monitor", "quarantine":
+		result.Malware = policy.Malware
+	default:
+		return remotePolicy{}, errors.New("invalid malware scanner policy")
+	}
+	for _, item := range policy.Rules {
+		if item.Kind == "country" || item.Kind == "asn" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(item.Value)
+		if item.Kind != "ip" || err != nil || prefix != prefix.Masked() ||
+			(item.Action != "allow" && item.Action != "deny") ||
+			(item.Direction != "in" && item.Direction != "out" && item.Direction != "both") {
+			return remotePolicy{}, errors.New("invalid policy network rule")
+		}
+		result.Rules = append(result.Rules, networkRule{prefix, item.Action, item.Direction})
+	}
+	for _, row := range policy.SharedSubnets {
+		prefix, err := netip.ParsePrefix(row.CIDR)
+		if err != nil || !prefix.Addr().Is4() || !public(prefix.Addr()) || prefix.Bits() != 24 || prefix != prefix.Masked() ||
+			row.Direction != "in" || row.TTL <= 0 || row.TTL > 30*86400 {
+			return remotePolicy{}, errors.New("invalid shared subnet")
+		}
+		result.SharedSubnets = append(result.SharedSubnets, prefix)
+	}
+	if len(policy.MalwareHashes) != 0 {
+		result.MalwareHashes = make(map[string]struct{}, len(policy.MalwareHashes))
+	}
+	for _, hash := range policy.MalwareHashes {
+		if !hashPattern.MatchString(hash) {
+			return remotePolicy{}, errors.New("invalid shared malware hash")
+		}
+		result.MalwareHashes[hash] = struct{}{}
+	}
+	for _, row := range policy.Indicators {
+		ip, err := netip.ParseAddr(row.IP)
+		if err != nil || !public(ip) || row.TTL <= 0 || row.TTL > 1800 || !fingerprintPattern.MatchString(row.Fingerprint) ||
+			(row.Direction != "in" && row.Direction != "out") || (row.Source != "account" && (row.Source != "shared" || row.Direction != "in")) {
+			return remotePolicy{}, errors.New("invalid policy indicator")
+		}
+	}
+	return result, nil
+}
+
+type block struct {
+	IP        netip.Addr
+	Direction string
+	TTL       int
+}
+
+func filterPolicy(indicators []indicator, allow []netip.Prefix, controls []netip.Addr, elapsed time.Duration) []block {
+	remaining := int(elapsed/time.Second) + 1
+	seen := map[bucketKey]bool{}
+	list := make([]block, 0, len(indicators))
+	control := make(map[netip.Addr]bool, len(controls))
+	for _, ip := range controls {
+		control[ip.Unmap()] = true
+	}
+	for _, row := range indicators {
+		ip, _ := netip.ParseAddr(row.IP)
+		key := bucketKey{ip, row.Direction}
+		if seen[key] || row.TTL <= remaining || inPrefixes(ip, allow) || control[ip] {
+			continue
+		}
+		seen[key] = true
+		list = append(list, block{ip, row.Direction, row.TTL - remaining})
+	}
+	return list
+}

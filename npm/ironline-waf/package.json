@@ -1,0 +1,38 @@
+{
+  "name": "ironline-waf",
+  "version": "0.5.0",
+  "description": "Zero-dependency IronLine Local WAF middleware and Threat Intelligence API client for Node.js",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "types": "./index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexpr07/ironline-agent.git",
+    "directory": "npm/ironline-waf"
+  },
+  "homepage": "https://ironline.omegaconceptsdesign.com",
+  "keywords": [
+    "waf",
+    "firewall",
+    "security",
+    "express",
+    "middleware",
+    "threat-intelligence"
+  ]
+}
