@@ -18,7 +18,7 @@ Create an account in the [IronLine console](https://ironline.omegaconceptsdesign
 curl -fsSL https://ironline.omegaconceptsdesign.com/install.sh | sudo bash -s -- --allow 'YOUR_IP'
 ```
 
-**From source.** Needs Go 1.27.5 or newer, nftables, and systemd:
+**From source.** Go 1.24 is the module minimum; release builds use Go 1.27.5. Linux needs nftables and systemd:
 
 ```bash
 git clone https://github.com/alexpr07/ironline-agent.git
@@ -49,6 +49,59 @@ With Go 1.27.5, from `agent/`:
     sha256sum ironline-agent-linux-amd64
 
 Compare the result with the published [SHA256SUMS](https://ironline.omegaconceptsdesign.com/downloads/SHA256SUMS).
+
+## Optional signed channels (0.6.0+)
+
+The current fresh installer and tag workflow are separate from the signed update feed. 0.5.10 is the existing stable download; the pipeline does not make a 0.6.0 download available by itself. Manual remains the default.
+
+First install a trusted 0.6.0+ binary manually on a disposable Linux host. Verify the channel public key fingerprint out of band. Install the raw 32-byte Ed25519 public key (base64 text) as root, mode `0644` or `0600`: `/etc/ironline/release-beta.pub` for Beta, `/etc/ironline/release.pub` for Stable. For example, `sudo install -o root -g root -m 0644 verified-beta.pub /etc/ironline/release-beta.pub`. Pin only channels you intend to trust; one channel’s key never substitutes for the other.
+
+Run `sudo bash tools/enable-updates.sh` from a reviewed checkout. This opts in to a separate randomized hourly systemd timer but does not replace the installed agent. Select Beta or Stable for that host in Fleet. The agent sends enrollment credentials only to the official IronLine policy endpoint. It downloads signed files separately from `https://raw.githubusercontent.com/alexpr07/ironline-agent/release-feed/releases/{channel}/{arch}/` without credentials or redirects. It rejects a version that is not newer. A successful replacement requires an active agent and a fresh successful policy proof from its current PID; otherwise the previous binary is restored and restarted.
+
+Smoke-test both architectures with recovery-console access before widening a rollout: check `ironline-agent --version`, `systemctl list-timers ironline-update.timer`, `systemctl status ironline.service`, and `journalctl -u ironline-update.service -u ironline.service -n 50`. Only on an enrolled disposable host with an approved feed, optionally run `sudo systemctl start ironline-update.service` to test without waiting for the timer. Verify a fresh policy sync and normal traffic in Monitor before any enforcement trial. To stop updates, select Manual and run `sudo systemctl disable --now ironline-update.timer`; stop `ironline-update.service` too if active. To recover manually, with the agent stopped restore `/usr/local/sbin/ironline-agent.previous` after verifying its version, then start the agent. Do not remove quarantine while uninstalling. The publisher CI runs a separate throwaway systemd service using fixture bytes and keys, never the installed agent.
+
+### Maintainer setup
+
+1. Create `beta` from the intended release source and protect `beta` and `main` with required checks, reviewed changes, and no force pushes. Restrict `release-feed` to the repository publisher with no force pushes or deletions; keep it data-only. The first publish creates an unborn `release-feed` branch if needed. Allow this repository’s `GITHUB_TOKEN` to write contents for the publisher only. The existing tag build and the hosted fresh installer are unchanged.
+2. Configure `beta` and `stable` before running Actions. With a recent authenticated GitHub CLI on `PATH`, run `node tools/configure-channels.mjs --check` from the official checkout. It checks for pre-existing release configuration without changing it. For a new setup on native Windows, specify a **nonexistent** folder named `ironline-keys-NAME` directly under your home directory on local NTFS. Do not create it yourself: the script creates it and verifies that the Windows ACL grants access only to your user before writing keys. A redirected or junction home, non-NTFS drive, or unverifiable ACL is rejected.
+
+   PowerShell:
+
+   ```powershell
+   node tools/configure-channels.mjs --apply REVIEWER_LOGIN "$HOME\ironline-keys-release"
+   ```
+
+   Git Bash using native Windows Node:
+
+   ```sh
+   node tools/configure-channels.mjs --apply REVIEWER_LOGIN "$(cygpath -aw "$HOME/ironline-keys-release")"
+   ```
+
+   On Linux, macOS, or WSL, create a private mode-0700 directory on the native POSIX filesystem outside all repos (`install -d -m 0700 /absolute/private/ironline-keys`), then run:
+
+   ```sh
+   node tools/configure-channels.mjs --apply REVIEWER_LOGIN /absolute/private/ironline-keys
+   ```
+
+   Apply creates two distinct key pairs, prints only public fingerprints, and won’t overwrite existing environments or key files. Keep the private directory offline after provisioning. Set Stable’s required reviewer to someone other than the person initiating the workflow when self-review is disabled. A sole maintainer authenticated as `alexpr07` can explicitly use `--allow-self-review` with `REVIEWER_LOGIN=alexpr07`; that still requires manually approving the protected deployment. Administrator bypass stays disabled in either case.
+
+3. For manual provisioning, pre-create environments `beta` and `stable` using **Selected branches and tags** with one branch rule each (`beta` and `main` respectively), no tag rules. Add the required Stable reviewer and disable administrator bypass. Generate two independent Ed25519 key pairs offline, for example with `name=beta` or `name=stable`:
+
+   ```sh
+   umask 077
+   openssl genpkey -algorithm ED25519 -out "$name.pem"
+   openssl pkcs8 -topk8 -nocrypt -in "$name.pem" -outform DER |
+     openssl base64 -A > "$name.private.b64"
+   openssl pkey -in "$name.pem" -pubout -outform DER |
+     tail -c 32 | openssl base64 -A > "$name.pub"
+   openssl base64 -d -A -in "$name.pub" | openssl dgst -sha256
+   ```
+
+   In each environment, set `RELEASE_SIGNING_KEY` to its base64 PKCS#8 DER private key and `RELEASE_PUBLIC_KEY` to its raw base64 public key. Set repository variables `BETA_PUBLIC_KEY` and `STABLE_PUBLIC_KEY` to the matching raw public keys. Set `STABLE_POLICY_REVIEWED=true` **only after** confirming administrator bypass is disabled in GitHub settings and provisioning succeeded. Both Stable gates verify required reviewers and custom branch protections via GitHub REST. An explicit administrator-bypass setting of `true` blocks publishing; the attestation is used only when REST omits the field. Remove the attestation if you change the policy, then verify it again before re-enabling publication. Distribute only public keys, using independently verified fingerprints. Keys never go in Git, build jobs, or onto agents.
+4. Bump the numeric `agentVersion` and land the agent tree on `beta`. Beta pushes run the pinned builds and the disposable systemd smoke, then sign and publish both architectures. Check both builds on disposable hosts before merging the exact `agent/` tree to `main`. Stable requires approval and validates both unexpired Beta signatures, hashes, version, and signed `sourceTree == git rev-parse HEAD:agent`. It copies those bytes without building again. If the agent tree changed, publish and test a new Beta version first. The publisher rejects downgrades or any changed byte/tree for an existing version.
+5. Manifests expire after seven days. Refresh either channel independently by running **Publish signed agent channels** manually on its branch, with Stable approval on `main`. Select the same previously published version and `agent/` tree. Refresh verifies only that channel’s existing signed manifests and binaries: no build, artifact download, or dependency on the other channel. It can renew an expired release. A push rerun for identical bytes does not extend expiry. Feed updates are serialized and never force-pushed. Never rewind the branch to roll back: use Manual and the local backup, then publish a higher fixed version.
+
+**Recovering partial setup:** Provisioning is not transactional. If a step fails, keep the generated `.pkcs8.der` and `.pub` files secure. Do not rerun `--apply` against partially configured environments or regenerate keys. Inspect environments, branch/reviewer rules, secrets and pins, and complete only missing steps using the same keys. When supplying an existing DER key to `gh secret set`, base64-encode it to stdin for that environment; never pass the contents as an argument. Leave `STABLE_POLICY_REVIEWED` unset until both channels and Stable protections have been checked. If no release was published and you intend to start over, explicitly remove only the partial configuration you own after review. For any published channel, retain pins and plan rotation before changing keys.
 
 ## License
 

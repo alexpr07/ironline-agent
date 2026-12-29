@@ -1,0 +1,198 @@
+name: Publish signed agent channels
+
+on:
+  push:
+    branches: [beta, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  beta-build:
+    if: github.ref == 'refs/heads/beta' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Vet, test, and build reproducible Beta binaries
+        working-directory: agent
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet .
+          go test ./...
+          version=$(sed -n 's/^const agentVersion = "\(.*\)"$/\1/p' main.go)
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          [[ "$(go run . --version)" == "IronLine agent $version" ]]
+          mkdir "$RUNNER_TEMP/ironline-beta-build"
+          for arch in amd64 arm64; do
+            target="$RUNNER_TEMP/ironline-beta-build/ironline-agent-linux-$arch"
+            GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$target" .
+            GOOS=linux GOARCH="$arch" go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$target.repeat" .
+            cmp "$target" "$target.repeat"
+            rm "$target.repeat"
+          done
+          [[ "$("$RUNNER_TEMP/ironline-beta-build/ironline-agent-linux-amd64" --version)" == "IronLine agent $version" ]]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ironline-beta-binaries
+          path: ${{ runner.temp }}/ironline-beta-build/ironline-agent-linux-*
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-update-smoke:
+    if: github.ref == 'refs/heads/beta' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Exercise real systemd restart and rollback on the runner
+        working-directory: agent
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go test -tags ironline_update_ci -c -o "$RUNNER_TEMP/ironline-update-ci.test" .
+          sudo env IRONLINE_TEST_SYSTEMD=1 "$RUNNER_TEMP/ironline-update-ci.test" -test.run '^TestSignedUpdateSystemdCI$' -test.v
+
+  publisher-tests:
+    if: github.ref == 'refs/heads/beta' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test tools/*.test.mjs
+      - run: bash -n tools/enable-updates.sh
+
+  stable-protection:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify Stable is protected before requesting a deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_POLICY_REVIEWED: ${{ vars.STABLE_POLICY_REVIEWED }}
+        run: |
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/environments/stable" |
+            node tools/publish-channel.mjs --check-stable-environment
+
+  publish:
+    if: >-
+      always() && !cancelled() && needs.publisher-tests.result == 'success' &&
+      ((github.ref == 'refs/heads/main' && needs.stable-protection.result == 'success') ||
+      (github.ref == 'refs/heads/beta' && (github.event_name == 'workflow_dispatch' ||
+      (needs.beta-build.result == 'success' && needs.linux-update-smoke.result == 'success'))))
+    needs: [beta-build, linux-update-smoke, publisher-tests, stable-protection]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    environment: ${{ github.ref_name == 'beta' && 'beta' || 'stable' }}
+    concurrency:
+      group: ironline-release-feed
+      cancel-in-progress: false
+    env:
+      CHANNEL: ${{ github.ref_name == 'beta' && 'beta' || 'stable' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Set isolated staging paths
+        run: printf 'FEED=%s/ironline-release-feed\nBUILDS=%s/ironline-beta-build\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Verify required Stable reviewers
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_POLICY_REVIEWED: ${{ vars.STABLE_POLICY_REVIEWED }}
+        run: |
+          curl --fail --silent --show-error \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/environments/stable" |
+            node tools/publish-channel.mjs --check-stable-environment
+      - uses: actions/download-artifact@v4
+        if: github.ref == 'refs/heads/beta' && github.event_name == 'push'
+        with:
+          name: ironline-beta-binaries
+          path: ${{ runner.temp }}/ironline-beta-build
+      - name: Check out feed without persisting authentication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git init -b release-feed "$FEED"
+          git -C "$FEED" remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          if git -C "$FEED" ls-remote --exit-code --heads origin refs/heads/release-feed >/dev/null; then
+            git -C "$FEED" fetch --depth=1 origin refs/heads/release-feed
+            git -C "$FEED" checkout -B release-feed FETCH_HEAD
+          else
+            status=$?
+            [[ "$status" == 2 ]]
+          fi
+      - name: Read release identity from checked out source
+        id: identity
+        run: |
+          version=$(sed -n 's/^const agentVersion = "\(.*\)"$/\1/p' agent/main.go)
+          source_tree=$(git rev-parse HEAD:agent)
+          [[ "$version" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          [[ "$source_tree" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]]
+          printf 'version=%s\nsource_tree=%s\n' "$version" "$source_tree" >> "$GITHUB_OUTPUT"
+      - name: Verify inputs and sign exact release bytes
+        env:
+          VERSION: ${{ steps.identity.outputs.version }}
+          SOURCE_TREE: ${{ steps.identity.outputs.source_tree }}
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_PUBLIC_KEY: ${{ vars.RELEASE_PUBLIC_KEY }}
+          BETA_PUBLIC_KEY: ${{ vars.BETA_PUBLIC_KEY }}
+          STABLE_PUBLIC_KEY: ${{ vars.STABLE_PUBLIC_KEY }}
+        run: |
+          args=("$CHANNEL" "$GITHUB_REF_NAME" "$VERSION" "$SOURCE_TREE" "$FEED")
+          if [[ "$CHANNEL" == beta && "$GITHUB_EVENT_NAME" == push ]]; then args+=("$BUILDS"); fi
+          node tools/publish-channel.mjs "${args[@]}"
+      - name: Commit the channel and push without force
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git -C "$FEED" add -- "releases/$CHANNEL"
+          if git -C "$FEED" diff --cached --quiet; then exit 0; fi
+          git -C "$FEED" diff --cached --name-only -z |
+            node -e 'const p=require("node:fs").readFileSync(0,"utf8").split("\0").filter(Boolean); if(!p.every(n=>n.startsWith(`releases/${process.env.CHANNEL}/`)))process.exit(1)'
+          git -C "$FEED" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            -c core.hooksPath=/dev/null commit -m "Publish $CHANNEL agent channel"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git -C "$FEED" push origin HEAD:refs/heads/release-feed

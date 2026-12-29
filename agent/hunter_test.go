@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
@@ -11,6 +12,93 @@ import (
 	"testing"
 	"time"
 )
+
+func TestHunterDeliveryRetryRestartAndTrimming(t *testing.T) {
+	now := time.Now()
+	h := &hunterState{}
+	h.bindEnrollment("first")
+	p := profile{mode: "monitor", role: "web", hunter: &hunterPolicy{DigestSeconds: 120, MaxItems: 2, MaxBytes: 410}}
+	h.add(hunterItem{"type": "listener", "port": 8080, "process": "fixture"}, netip.Addr{}, now)
+	for i := range 2 {
+		h.add(hunterItem{"type": "web", "site": "fixture.example", "route": "/unknown-" + strings.Repeat("x", 70),
+			"params": []string{}, "method": "GET", "status": 404, "user_agent": fmt.Sprintf("fixture-%d", i)},
+			netip.AddrFrom4([4]byte{8, 8, 4, byte(i + 4)}), now)
+	}
+	digest := h.investigation(p, now)
+	var parsed struct {
+		Items    []hunterItem
+		ActorIPs map[string]string `json:"actor_ips"`
+	}
+	if err := json.Unmarshal(digest, &parsed); err != nil || len(parsed.Items) != 1 ||
+		parsed.Items[0]["type"] != "listener" || len(parsed.ActorIPs) != 0 || len(h.reviewed) != 0 {
+		t.Fatalf("trimmed digest lost priority or retained unused aliases: %s", digest)
+	}
+	first, ok := h.nextDelivery(now)
+	if !ok || len(first.Keys) != 1 {
+		t.Fatal("trimmed keys were not isolated")
+	}
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-IronLine-Delivery") != first.ID {
+			t.Error("delivery ID changed")
+		}
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"accepted":false,"retry_after":60}`)
+	}))
+	defer endpoint.Close()
+	api := &client{base: endpoint.URL, http: endpoint.Client()}
+	accepted, retry := api.investigate(context.Background(), first)
+	if accepted || retry != time.Minute {
+		t.Fatal("incorrect negative acknowledgement")
+	}
+	h.delivered(first.ID, now, accepted, retry)
+	path := filepath.Join(t.TempDir(), "hunter.json")
+	h.save(path, now)
+	restored := &hunterState{}
+	restored.load(path, now)
+	restored.bindEnrollment("first")
+	if _, ok := restored.nextDelivery(now.Add(30 * time.Second)); ok {
+		t.Fatal("retry did not respect retry_after through restart")
+	}
+	retryItem, ok := restored.nextDelivery(now.Add(time.Minute))
+	if !ok || retryItem.ID != first.ID || len(restored.reviewed) != 0 {
+		t.Fatal("negative acknowledgement lost pending delivery")
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	accepted, retry = api.investigate(ctx, retryItem)
+	if accepted {
+		t.Fatal("timeout acknowledged a delivery")
+	}
+	restored.delivered(first.ID, now.Add(time.Minute), accepted, retry)
+	restored.delivered(first.ID, now.Add(2*time.Minute), true, 0)
+	if len(restored.reviewed) != 1 {
+		t.Fatal("success did not acknowledge only included evidence")
+	}
+	if body := restored.investigation(p, now.Add(2*time.Minute)); !strings.Contains(string(body), "fixture-1") {
+		t.Fatalf("trimmed web work was lost: %s", body)
+	}
+	restored.bindEnrollment("second")
+	if _, ok := restored.nextDelivery(now.Add(2 * time.Minute)); ok {
+		t.Fatal("retained queued uploads from a different enrollment")
+	}
+}
+
+func TestHunterLearningDoesNotEnforceSignature(t *testing.T) {
+	now := time.Now()
+	h := &hunterState{ready: now.Add(-3 * time.Minute)}
+	ip := netip.MustParseAddr("8.8.4.4")
+	p := profile{mode: "enforce", wafMode: "enforce", hunter: &hunterPolicy{
+		DigestSeconds: 120, LearningSeconds: 86400, Enforce: true, BaselineVisitors: 1,
+		Signatures: []hunterSignature{{ID: strings.Repeat("a", 64), Field: "route", Literal: "$test{marker}"}}}}
+	h.baseline = map[hunterWebKey]time.Time{{IP: ip, Route: "/ordinary"}: now}
+	if h.learned(p, "/$test{marker}", "", ip, now) {
+		t.Fatal("learned signature enforced before 24 hours")
+	}
+	h.ready = now.Add(-24 * time.Hour)
+	if !h.learned(p, "/$test{marker}", "", ip, now) {
+		t.Fatal("learned signature not available after learning")
+	}
+}
 
 func TestHunterDigestMinimizesAndCorrelates(t *testing.T) {
 	h := &hunterState{}
@@ -93,6 +181,9 @@ func TestHunterRestartAndOrdinaryTraffic(t *testing.T) {
 	for range 10000 {
 		h.add(web("/products/{id}", 200), ip, now.Add(-time.Hour))
 	}
+	other := web("/another-shop", 200)
+	other["site"] = "another.example"
+	h.add(other, ip, now.Add(-time.Hour))
 	path := filepath.Join(t.TempDir(), "hunter.json")
 	h.save(path, now)
 	restored := &hunterState{}
@@ -111,7 +202,7 @@ func TestHunterRestartAndOrdinaryTraffic(t *testing.T) {
 			t.Errorf("threw away history: missing %s from %s", expected, result)
 		}
 	}
-	if len(restored.baseline) != 1 {
+	if len(restored.baseline) != 2 {
 		t.Fatalf("successful-traffic baseline was not compacted or restored: %d", len(restored.baseline))
 	}
 }

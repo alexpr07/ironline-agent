@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -255,9 +256,10 @@ type accessRecord struct {
 }
 
 type wafLog struct {
-	mu   sync.Mutex
-	rows [2048]accessRecord
-	next int
+	matched atomic.Int64
+	mu      sync.Mutex
+	rows    [2048]accessRecord
+	next    int
 }
 
 func (l *wafLog) add(line string) {
@@ -334,6 +336,9 @@ func (l *wafLog) correlate(ip netip.Addr, hit wafEvidence) *wafAccess {
 	} else if match == 1 {
 		info.Status = &status
 	}
+	if info.Status != nil {
+		l.matched.Store(time.Now().Unix())
+	}
 	return info
 }
 
@@ -360,6 +365,7 @@ func (l *wafLog) late(pending map[string]wafPendingEvent, now time.Time) []wafLa
 		for _, row := range l.rows {
 			if row.id == id && row.at.Unix() >= event.at && row.at.Unix()-event.at <= 120 {
 				out = append(out, wafLateStatus{id, event.ip, row.status})
+				l.matched.Store(now.Unix())
 				break
 			}
 		}

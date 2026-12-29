@@ -114,6 +114,8 @@ type report struct {
 	ListenersTruncated bool             `json:"listeners_truncated,omitempty"`
 	Malware            []fileFinding    `json:"malware_findings,omitempty"`
 	Posture            *securityPosture `json:"posture,omitempty"`
+	Health             *runtimeHealth   `json:"health,omitempty"`
+	Integrity          []integrityEvent `json:"integrity,omitempty"`
 }
 
 func exampleReport() report {

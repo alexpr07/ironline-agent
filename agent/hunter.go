@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,7 @@ type hunterVisitor struct {
 
 type hunterState struct {
 	mu         sync.Mutex
+	saveMu     sync.Mutex
 	rows       [8192]hunterObservation
 	next       int
 	baseline   map[hunterWebKey]time.Time
@@ -57,9 +59,12 @@ type hunterState struct {
 	pendingWeb map[string]hunterObservation
 	visitors   map[netip.Addr]hunterVisitor
 	reviewed   map[string]time.Time
+	aged       map[string]time.Time
 	feedback   map[hunterFeedback]time.Time
 	sent       map[hunterFeedback]bool
 	lastSubmit time.Time
+	pending    []hunterDelivery
+	enrollment string
 	ready      time.Time
 }
 
@@ -126,8 +131,9 @@ func (h *hunterState) linkWeb(line string, now time.Time) bool {
 	if ok && now.Sub(row.at) <= 2*time.Minute {
 		row.item["status"], _ = strconv.Atoi(fields[2])
 		h.add(row.item, row.ip, row.at)
+		return true
 	}
-	return true
+	return false
 }
 
 func (h *hunterState) flushWeb(now time.Time) {
@@ -380,7 +386,7 @@ func (h *hunterState) learned(p profile, uri, ua string, ip netip.Addr, now time
 			continue
 		}
 		if len(successes) < p.hunter.BaselineVisitors || now.Sub(h.saturated) <= 24*time.Hour ||
-			now.Sub(h.ready) < time.Duration(p.hunter.DigestSeconds)*time.Second {
+			now.Sub(h.ready) < time.Duration(max(p.hunter.DigestSeconds, p.hunter.LearningSeconds))*time.Second {
 			continue
 		}
 		if len(h.feedback) < 200 {
@@ -431,12 +437,25 @@ func (h *hunterState) acknowledge(rows []hunterFeedback) {
 	}
 }
 
+func hunterGroupKey(row hunterObservation) string {
+	switch row.item["type"] {
+	case "web":
+		values := []any{row.item["site"], row.item["route"], row.item["method"], row.item["status"], row.item["params"], row.item["user_agent"]}
+		key, _ := json.Marshal(values)
+		return "web/" + string(key)
+	case "login":
+		return fmt.Sprint("login/", row.ip, "/", row.item["account"], "/", row.item["result"], "/", row.item["method"])
+	default:
+		return fmt.Sprint(row.item["type"], "/", row.ip, "/", row.item["path"], "/", row.item["port"], "/", row.item["process"])
+	}
+}
+
 func (h *hunterState) investigation(p profile, now time.Time) []byte {
 	h.flushWeb(now)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	config := p.hunter
-	if p.mode == "off" || config == nil || now.Sub(h.lastSubmit) < time.Duration(config.DigestSeconds)*time.Second {
+	if p.mode == "off" || config == nil || len(h.pending) >= 8 || now.Sub(h.lastSubmit) < time.Duration(config.DigestSeconds)*time.Second {
 		return nil
 	}
 	if h.reviewed == nil {
@@ -447,13 +466,18 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 	actors := make(map[string]hunterItem)
 	items := make([]hunterItem, 0, config.MaxItems)
 	groups := make(map[string]hunterItem)
-	routines := make(map[netip.Addr]map[string]bool)
+	type visitorSite struct {
+		ip   netip.Addr
+		site string
+	}
+	routines := make(map[visitorSite]map[string]bool)
 	for row, at := range h.baseline {
 		if row.Params == "" && now.Sub(at) <= 24*time.Hour {
-			if routines[row.IP] == nil {
-				routines[row.IP] = make(map[string]bool)
+			key := visitorSite{row.IP, row.Site}
+			if routines[key] == nil {
+				routines[key] = make(map[string]bool)
 			}
-			routines[row.IP][row.Site+row.Route] = true
+			routines[key][row.Route] = true
 		}
 	}
 	recent := false
@@ -487,22 +511,66 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 			candidates = append(candidates, row)
 		}
 	}
+	queued := make(map[string]bool)
+	for _, delivery := range h.pending {
+		for key := range delivery.Keys {
+			queued[key] = true
+		}
+	}
+	itemKeys := make([]string, 0, config.MaxItems)
+	newKeys := make(map[string]time.Time)
+	stamps := make(map[string]time.Time)
+	fresh := func(row hunterObservation, key string) bool {
+		if !row.at.After(h.aged[key]) {
+			return false
+		}
+		stamp := h.reviewed[key]
+		return stamp.IsZero() || row.at.After(stamp) && (now.Sub(stamp) > 6*time.Hour || h.visitors[row.ip].First.After(stamp))
+	}
+	type candidate struct {
+		row  hunterObservation
+		key  string
+		rank int
+	}
+	ranked := make([]candidate, 0, len(candidates))
 	for _, row := range candidates {
-		if row.item == nil || now.Sub(row.at) > 7*24*time.Hour || row.item["_known"] == true {
+		if row.item["_known"] == true {
 			continue
 		}
-		kind := row.item["type"]
-		key := fmt.Sprint(kind, "/", row.item["site"], "/", row.item["route"], "/", row.item["method"], "/", row.item["status"], "/", row.item["params"])
-		if kind != "web" {
-			key = fmt.Sprint(kind, row.ip, "/", row.item["path"], "/", row.item["port"], "/", row.item["process"])
+		key := hunterGroupKey(row)
+		if queued[key] {
+			continue
 		}
+		rank := 2
+		if fresh(row, key) {
+			newKeys[key] = row.at
+			rank = 0
+			if row.item["type"] == "web" {
+				rank = 1
+			}
+		}
+		if row.at.After(stamps[key]) {
+			stamps[key] = row.at
+		}
+		ranked = append(ranked, candidate{row, key, rank})
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if a, b := ranked[i], ranked[j]; a.rank != b.rank {
+			return a.rank < b.rank
+		} else if a.rank < 2 && a.key != b.key {
+			return stamps[a.key].Before(stamps[b.key])
+		}
+		return false
+	})
+	for _, entry := range ranked {
+		row, key := entry.row, entry.key
+		kind := row.item["type"]
 		group := groups[key]
 		if group == nil {
 			if len(items) >= config.MaxItems {
 				continue
 			}
-			actor := h.visitors[row.ip]
-			if now.Sub(row.at) <= interval && (h.reviewed[key].IsZero() || now.Sub(h.reviewed[key]) > 6*time.Hour || actor.First.After(h.reviewed[key])) {
+			if !newKeys[key].IsZero() {
 				recent = true
 			}
 			group = make(hunterItem)
@@ -521,6 +589,7 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 			}
 			groups[key] = group
 			items = append(items, group)
+			itemKeys = append(itemKeys, key)
 		}
 		if row.ip.IsValid() {
 			actor := ids[row.ip]
@@ -546,7 +615,8 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 		if kind == "web" {
 			count, _ := row.item["count"].(int)
 			group["count"] = group["count"].(int) + max(count, 1)
-			group["routine_routes_hit"] = max(group["routine_routes_hit"].(int), len(routines[row.ip]))
+			site, _ := row.item["site"].(string)
+			group["routine_routes_hit"] = max(group["routine_routes_hit"].(int), len(routines[visitorSite{row.ip, site}]))
 			group["history_days"] = max(group["history_days"].(int), int(now.Sub(row.at)/(24*time.Hour)))
 		}
 	}
@@ -558,12 +628,34 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 		digest["learning"] = h.ready.IsZero() || now.Sub(h.ready) < time.Duration(config.LearningSeconds)*time.Second
 	}
 	for len(items) > 0 {
+		used := make(map[string]hunterItem)
+		keys := make(map[string]time.Time, len(items))
+		newIncluded := false
+		for i, item := range items {
+			key := itemKeys[i]
+			keys[key] = stamps[key]
+			newIncluded = newIncluded || !newKeys[key].IsZero()
+			if alias, ok := item["actor"].(string); ok {
+				used[alias] = actors[alias]
+			}
+			if aliases, ok := item["actors"].([]string); ok {
+				for _, alias := range aliases {
+					used[alias] = actors[alias]
+				}
+			}
+		}
+		if !newIncluded {
+			return nil
+		}
+		digest["actors"] = used
 		digest["items"] = items
 		data, err := json.Marshal(digest)
 		if err == nil && len(data) <= config.MaxBytes {
 			actorIPs := make(map[string]string, len(ids))
 			for ip, alias := range ids {
-				actorIPs[alias] = ip.String()
+				if used[alias] != nil {
+					actorIPs[alias] = ip.String()
+				}
 			}
 			digest["actor_ips"] = actorIPs
 			data, err = json.Marshal(digest)
@@ -571,14 +663,7 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 				return nil
 			}
 			h.lastSubmit = now
-			for key := range groups {
-				h.reviewed[key] = now
-			}
-			for key, stamp := range h.reviewed {
-				if now.Sub(stamp) > 6*time.Hour {
-					delete(h.reviewed, key)
-				}
-			}
+			h.pending = append(h.pending, hunterDelivery{ID: rand.Text(), Body: data, Keys: keys, Created: now})
 			return data
 		}
 		items = items[:len(items)-1]

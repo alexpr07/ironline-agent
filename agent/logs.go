@@ -189,7 +189,9 @@ func tailLogs(ctx context.Context, current func() profile, output chan<- sightin
 					access.add(line)
 				}
 				if (kind == webLog || kind == authLog) && p.hunter != nil && active {
-					if kind == webLog && hunter.linkWeb(line, time.Now()) {
+					now := time.Now()
+					if kind == webLog && hunter.linkWeb(line, now) {
+						access.matched.Store(now.Unix())
 						return
 					}
 					hunter.log(kind, line, p)

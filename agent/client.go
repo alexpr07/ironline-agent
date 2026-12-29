@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -29,7 +30,7 @@ type indicator struct {
 	TTL         int    `json:"ttl"`
 }
 
-func (c *client) request(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+func (c *client) request(ctx context.Context, method, path string, body []byte, delivery ...string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("invalid control-plane request")
@@ -41,6 +42,9 @@ func (c *client) request(ctx context.Context, method, path string, body []byte) 
 		req.Header.Set("X-IronLine-Shared-Threats", "1")
 	}
 	req.Header.Set("X-IronLine-Hunter", "1")
+	if len(delivery) != 0 {
+		req.Header.Set("X-IronLine-Delivery", delivery[0])
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -68,17 +72,24 @@ func (c *client) submit(ctx context.Context, data report) error {
 	return nil
 }
 
-func (c *client) investigate(ctx context.Context, data []byte) {
-	res, err := c.request(ctx, http.MethodPost, "/api/agent/investigate", data)
+func (c *client) investigate(ctx context.Context, delivery hunterDelivery) (bool, time.Duration) {
+	res, err := c.request(ctx, http.MethodPost, "/api/agent/investigate", delivery.Body, delivery.ID)
 	if err != nil {
 		log.Printf("investigation upload failed: %v", err)
-		return
+		return false, 0
 	}
 	defer res.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
+	var result struct {
+		Accepted   bool `json:"accepted"`
+		RetryAfter int  `json:"retry_after"`
+	}
+	err = json.NewDecoder(io.LimitReader(res.Body, 1024)).Decode(&result)
+	header, _ := strconv.Atoi(res.Header.Get("Retry-After"))
 	if res.StatusCode != http.StatusAccepted {
 		log.Printf("investigation upload failed: control plane returned HTTP %d", res.StatusCode)
 	}
+	return err == nil && res.StatusCode == http.StatusAccepted && result.Accepted,
+		time.Duration(min(900, max(0, header, result.RetryAfter))) * time.Second
 }
 
 type networkRule struct {
@@ -87,6 +98,8 @@ type networkRule struct {
 }
 
 type remotePolicy struct {
+	Authorized    bool
+	UpdateChannel string
 	Hunter        *hunterPolicy
 	Mode          string
 	Role          string
@@ -100,6 +113,7 @@ type remotePolicy struct {
 	MalwareHashes map[string]struct{}
 	MalwareSafe   map[string]struct{}
 	HunterBlocked []string
+	HunterOnly    []string
 }
 
 func (c *client) policy(ctx context.Context) (remotePolicy, error) {
@@ -122,6 +136,7 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 	var policy struct {
 		Hunter        *hunterPolicy `json:"hunter"`
 		Entitled      *bool         `json:"entitled"`
+		UpdateChannel string        `json:"update_channel"`
 		Mode          string        `json:"desired_mode"`
 		Role          string        `json:"role"`
 		Decoys        bool          `json:"decoy_ports"`
@@ -137,6 +152,7 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		MalwareHashes []string `json:"malware_hashes"`
 		MalwareSafe   []string `json:"malware_safe"`
 		HunterBlocked []string `json:"hunter_blocked"`
+		HunterOnly    []string `json:"hunter_only"`
 		Rules         []struct {
 			Kind, Action, Direction, Value string
 		} `json:"custom_rules"`
@@ -156,8 +172,12 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 	if policy.Role != "general" && policy.Role != "web" && policy.Role != "database" {
 		return remotePolicy{}, errors.New("invalid server role")
 	}
-	result := remotePolicy{Mode: policy.Mode, Role: policy.Role, Decoys: policy.Decoys && policy.Mode != "off", Indicators: policy.Indicators}
-	if len(policy.MalwareSafe) > 100 || len(policy.HunterBlocked) > 200 {
+	result := remotePolicy{Mode: policy.Mode, Role: policy.Role, Decoys: policy.Decoys && policy.Mode != "off", Indicators: policy.Indicators,
+		Authorized: *policy.Entitled, UpdateChannel: policy.UpdateChannel}
+	if !result.Authorized {
+		result.UpdateChannel = ""
+	}
+	if len(policy.MalwareSafe) > 100 || len(policy.HunterBlocked) > 200 || len(policy.HunterOnly) > 200 {
 		return remotePolicy{}, errors.New("invalid exception or investigation block set")
 	}
 	result.MalwareSafe = make(map[string]struct{}, len(policy.MalwareSafe))
@@ -168,6 +188,7 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		result.MalwareSafe[hash] = struct{}{}
 	}
 	result.HunterBlocked = policy.HunterBlocked
+	result.HunterOnly = policy.HunterOnly
 	if h := policy.Hunter; h != nil {
 		if h.DigestSeconds < 15 || h.DigestSeconds > 86400 || h.LearningSeconds < 0 || h.LearningSeconds > 30*86400 || h.MaxItems <= 0 || h.MaxItems > 256 ||
 			h.MaxBytes <= 0 || h.MaxBytes > maxBody || h.BaselineVisitors <= 0 || h.BaselineVisitors > 128 ||

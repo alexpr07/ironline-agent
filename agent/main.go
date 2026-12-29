@@ -26,7 +26,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.5.10"
+const agentVersion = "0.6.0"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -37,13 +37,13 @@ func hostIdentity(raw, token string) (string, error) {
 }
 
 type config struct {
-	origin      *url.URL
-	token, host string
-	enforce     bool
-	allow       []netip.Prefix
-	wafListen   string
-	wafGroup    string
-	scanPaths   []string
+	origin                    *url.URL
+	token, host               string
+	enforce                   bool
+	allow                     []netip.Prefix
+	wafListen                 string
+	wafGroup                  string
+	scanPaths, integrityPaths []string
 }
 
 func loadConfig() (config, error) {
@@ -83,6 +83,10 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	cfg.integrityPaths, err = integrityRoots(os.Getenv("IRONLINE_INTEGRITY_PATHS"))
+	if err != nil {
+		return config{}, err
+	}
 	cfg.wafListen = os.Getenv("IRONLINE_WAF_LISTEN")
 	if cfg.wafListen == "" {
 		cfg.wafListen = "/run/ironline/waf.sock"
@@ -112,6 +116,7 @@ func loadConfig() (config, error) {
 }
 
 func run(ctx context.Context, cfg config) error {
+	health := &healthClock{started: time.Now().UnixNano()}
 	firewall := newNFT()
 	if err := firewall.cleanup(ctx); err != nil {
 		return err
@@ -166,13 +171,38 @@ func run(ctx context.Context, cfg config) error {
 	hunter := &hunterState{}
 	hunterPath := filepath.Join(filepath.Dir(quarantineDir), "hunter.json")
 	hunter.load(hunterPath, time.Now())
+	enrollment := fmt.Sprintf("%x", sha256.Sum256([]byte(api.base+"\x00"+api.token+"\x00"+api.host)))
+	hunter.bindEnrollment(enrollment)
+	integrity := loadIntegrity(filepath.Join(agentState, "integrity.json"), enrollment, cfg.integrityPaths)
+	panel := detectPanel(func(path string) bool { info, err := os.Stat(path); return err == nil && info.Mode().IsRegular() })
+	if len(cfg.integrityPaths) > 0 {
+		go func() {
+			timer := time.NewTicker(time.Minute)
+			defer timer.Stop()
+			for {
+				if guard.current().mode != "off" {
+					job, cancel := context.WithTimeout(ctx, 20*time.Second)
+					err := integrity.scan(job)
+					cancel()
+					if err != nil && ctx.Err() == nil {
+						log.Print("integrity scan incomplete; retaining previous snapshot")
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-timer.C:
+				}
+			}
+		}()
+	}
 	hunterDone := make(chan struct{})
 	go func() {
 		defer close(hunterDone)
 		hunter.persist(ctx, hunterPath)
 	}()
 	go watchHunterFiles(ctx, cfg.scanPaths, guard.current, hunter)
-	go watchMalware(ctx, cfg.scanPaths, guard.current, files)
+	go watchMalware(ctx, cfg.scanPaths, guard.current, files, &health.scan)
 	go watchPosture(ctx, cfg.scanPaths, postures)
 	go func() {
 		var findings []fileFinding
@@ -196,6 +226,9 @@ func run(ctx context.Context, cfg config) error {
 				p := guard.current()
 				if data.Mode != "off" {
 					data.WAFStatus = access.late(wafPending, time.Now())
+					if len(cfg.integrityPaths) > 0 {
+						data.Integrity = integrity.pending()
+					}
 					if p.hunter != nil {
 						data.HunterFeedback = hunter.pendingFeedback()
 					}
@@ -225,11 +258,15 @@ func run(ctx context.Context, cfg config) error {
 					clear(wafPending)
 					listenerBaseline = nil
 				}
+				data.Health = &runtimeHealth{agentVersion, stamp(health.policy.Load()), stamp(health.scan.Load()), stamp(access.matched.Load()), panel}
 				if err := api.submit(ctx, data); err != nil {
 					if ctx.Err() == nil {
 						log.Printf("sample upload failed: %v", err)
 					}
 				} else {
+					if err := integrity.acknowledge(data.Integrity); err != nil {
+						log.Print("could not persist integrity acknowledgement")
+					}
 					hunter.acknowledge(data.HunterFeedback)
 					for _, row := range data.WAFStatus {
 						delete(wafPending, row.ID)
@@ -250,8 +287,27 @@ func run(ctx context.Context, cfg config) error {
 						posture = nil
 					}
 				}
-				if digest := hunter.investigation(p, time.Now()); digest != nil {
-					api.investigate(ctx, digest)
+				now := time.Now()
+				if hunter.prunePending(now, false) {
+					hunter.save(hunterPath, now)
+				}
+				if p.mode != "off" && p.hunter != nil && now.Before(p.wafUntil) {
+					staged := hunter.investigation(p, now) != nil
+					saved := staged && hunter.save(hunterPath, now)
+					latest := guard.current()
+					if delivery, ok := hunter.nextDelivery(now); ok && latest.mode != "off" && latest.hunter != nil && now.Before(latest.wafUntil) {
+						if !saved && !hunter.save(hunterPath, now) {
+							log.Print("investigation upload deferred: could not persist pending delivery")
+							continue
+						}
+						current, stillPending := hunter.nextDelivery(time.Now())
+						if !stillPending || current.ID != delivery.ID {
+							continue
+						}
+						accepted, retry := api.investigate(ctx, delivery)
+						hunter.delivered(delivery.ID, time.Now(), accepted, retry)
+						hunter.save(hunterPath, time.Now())
+					}
 				}
 			}
 		}
@@ -267,7 +323,7 @@ func run(ctx context.Context, cfg config) error {
 	go serveWAF(ctx, cfg, guard, sightings, hunter)
 	go func() {
 		defer close(syncDone)
-		poll(ctx, api, firewall, cfg, guard)
+		poll(ctx, api, firewall, cfg, guard, hunter, hunterPath, health)
 	}()
 	go func() {
 		defer close(fastDone)
@@ -447,7 +503,7 @@ func (s *firewallState) mergeLocal(rows []block, current profile, now time.Time)
 	return rows
 }
 
-func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *defenseGuard) {
+func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *defenseGuard, hunter *hunterState, hunterPath string, health *healthClock) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var next time.Time
@@ -467,6 +523,20 @@ func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *def
 			}
 			request, cancel := context.WithDeadline(ctx, deadline)
 			policy, err := api.policy(request)
+			if err == nil {
+				if policy.Mode == "off" || policy.Hunter == nil {
+					if hunter.prunePending(started, true) {
+						hunter.save(hunterPath, started)
+					}
+				} else if hunter.learning(policy.Hunter, started) {
+					policy.Indicators = slices.DeleteFunc(policy.Indicators, func(row indicator) bool {
+						return row.Source == "account" && row.Direction == "in" && slices.Contains(policy.HunterOnly, row.IP)
+					})
+					policy.HunterBlocked = slices.DeleteFunc(policy.HunterBlocked, func(ip string) bool {
+						return slices.Contains(policy.HunterOnly, ip)
+					})
+				}
+			}
 			var controls []netip.Addr
 			if err == nil && (policy.Mode == "enforce" && len(cfg.allow) != 0 ||
 				policy.Mode != "off" && (policy.Role == "database" || policy.WAFMode == "enforce")) {
@@ -477,6 +547,9 @@ func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *def
 			}
 			if err == nil {
 				err = guard.sync(request, firewall, cfg, policy, controls, started)
+				if err == nil && policy.Authorized {
+					health.policySynced(time.Now())
+				}
 			}
 			cancel()
 			if err != nil && ctx.Err() == nil {
@@ -524,6 +597,14 @@ func main() {
 	cfg, err := loadConfig()
 	if err != nil {
 		log.Fatal(err)
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--update" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		if err := runUpdate(ctx, cfg); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
