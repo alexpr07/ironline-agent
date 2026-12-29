@@ -21,6 +21,7 @@ var fingerprintPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type client struct {
 	base, token, host string
+	allow             string
 	http              *http.Client
 	updater           bool
 }
@@ -50,6 +51,7 @@ func (c *client) request(ctx context.Context, method, path string, body []byte, 
 	}
 	req.Header.Set("X-IronLine-Hunter", "1")
 	req.Header.Set("X-IronLine-Shared-AI", "1")
+	req.Header.Set("X-IronLine-Allow", c.allow)
 	if len(delivery) != 0 {
 		req.Header.Set("X-IronLine-Delivery", delivery[0])
 	}

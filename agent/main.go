@@ -26,7 +26,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.5"
+const agentVersion = "0.6.6"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -138,8 +138,15 @@ func run(ctx context.Context, cfg config) error {
 			log.Printf("could not remove IronLine table: %v", err)
 		}
 	}()
+	allowlist := make([]string, 0, len(cfg.allow))
+	for _, prefix := range cfg.allow {
+		allowlist = append(allowlist, prefix.String())
+	}
+	if len(allowlist) == 0 {
+		allowlist = append(allowlist, "none")
+	}
 	api := &client{
-		base: cfg.origin.String(), token: cfg.token, host: cfg.host,
+		base: cfg.origin.String(), token: cfg.token, host: cfg.host, allow: strings.Join(allowlist, ","),
 		http: &http.Client{Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		}, Transport: &http.Transport{ForceAttemptHTTP2: true}},
