@@ -108,6 +108,8 @@ type report struct {
 	Omitted            int              `json:"omitted"`
 	Peers              []peer           `json:"peers"`
 	Events             []defenseEvent   `json:"events,omitempty"`
+	WAFStatus          []wafLateStatus  `json:"waf_status,omitempty"`
+	HunterFeedback     []hunterFeedback `json:"hunter_feedback,omitempty"`
 	Listeners          *[]listeningPort `json:"listeners,omitempty"`
 	ListenersTruncated bool             `json:"listeners_truncated,omitempty"`
 	Malware            []fileFinding    `json:"malware_findings,omitempty"`

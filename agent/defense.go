@@ -11,15 +11,17 @@ import (
 )
 
 type defenseEvent struct {
-	IP      netip.Addr `json:"ip"`
-	Kind    string     `json:"kind"`
-	Count   int        `json:"count"`
-	Port    uint16     `json:"port,omitempty"`
-	Comm    string     `json:"comm,omitempty"`
-	UID     uint32     `json:"uid,omitempty"`
-	Source  string     `json:"source,omitempty"`
-	Signal  string     `json:"signal,omitempty"`
-	Blocked bool       `json:"blocked,omitempty"`
+	IP      netip.Addr     `json:"ip"`
+	Kind    string         `json:"kind"`
+	Count   int            `json:"count"`
+	Port    uint16         `json:"port,omitempty"`
+	Comm    string         `json:"comm,omitempty"`
+	UID     uint32         `json:"uid,omitempty"`
+	Source  string         `json:"source,omitempty"`
+	Signal  string         `json:"signal,omitempty"`
+	Blocked bool           `json:"blocked,omitempty"`
+	WAF     *wafEvidence   `json:"waf,omitempty"`
+	WAFMore []*wafEvidence `json:"waf_more,omitempty"`
 }
 
 func (e defenseEvent) direction() string {
@@ -46,6 +48,23 @@ type profile struct {
 	wafUntil      time.Time
 	malware       string
 	malwareHashes map[string]struct{}
+	malwareSafe   map[string]struct{}
+	hunter        *hunterPolicy
+	hunterBlocked map[netip.Addr]bool
+	subnets       []netip.Prefix
+}
+
+// A CDN hides the visitor from nftables, so the WAF applies inbound denies to the visitor address.
+func (p profile) denies(ip netip.Addr) bool {
+	if p.mode != "enforce" || p.wafMode != "enforce" || p.allows(ip, "in") {
+		return false
+	}
+	for _, rule := range p.rules {
+		if rule.Action == "deny" && rule.Direction != "out" && rule.Prefix.Contains(ip) {
+			return true
+		}
+	}
+	return p.hunterBlocked[ip] || inPrefixes(ip, p.subnets)
 }
 
 func (p profile) allows(ip netip.Addr, direction string) bool {
@@ -214,9 +233,19 @@ func (g *defenseGuard) sync(ctx context.Context, fw nft, cfg config, policy remo
 }
 
 func policyProfile(mode string, cfg config, policy remotePolicy, controls []netip.Addr, until time.Time) profile {
-	return profile{mode: mode, role: policy.Role, decoys: policy.Decoys && mode != "off", local: cfg.allow,
+	p := profile{mode: mode, role: policy.Role, decoys: policy.Decoys && mode != "off", local: cfg.allow,
 		rules: policy.Rules, controls: controls, wafMode: policy.WAFMode, wafExclusions: policy.WAFExclusions, wafUntil: until,
-		malware: policy.Malware, malwareHashes: policy.MalwareHashes}
+		malware: policy.Malware, malwareHashes: policy.MalwareHashes, malwareSafe: policy.MalwareSafe, hunter: policy.Hunter,
+		hunterBlocked: make(map[netip.Addr]bool)}
+	for _, rule := range subnetRules(policy, cfg.allow, controls) {
+		p.subnets = append(p.subnets, rule.Prefix)
+	}
+	for _, raw := range policy.HunterBlocked {
+		if ip, err := netip.ParseAddr(raw); err == nil && !p.allows(ip, "in") {
+			p.hunterBlocked[ip] = true
+		}
+	}
+	return p
 }
 
 func (g *defenseGuard) fastBlock(ctx context.Context, fw nft, job fastJob) bool {

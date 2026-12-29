@@ -132,7 +132,7 @@ func attribute(root string, wanted map[socketTuple]bool, services map[uint32]boo
 		}
 		pid := filepath.Join(root, entry.Name())
 		uid, ok := effectiveUID(filepath.Join(pid, "status"))
-		web := len(mailUIDs) == 1 && mailUIDs[0][uid]
+		web := len(mailUIDs) > 0 && mailUIDs[0][uid]
 		if !ok || !services[uid] && !web {
 			continue
 		}
@@ -142,7 +142,8 @@ func attribute(root string, wanted map[socketTuple]bool, services map[uint32]boo
 		}
 		comm := strings.TrimSpace(string(data))
 		known, fast := processClass(comm)
-		if !known && !web {
+		hunting := len(mailUIDs) > 1
+		if !known && !web && !hunting {
 			continue
 		}
 		if strings.HasPrefix(comm, "php-fpm") {
@@ -161,6 +162,15 @@ func attribute(root string, wanted map[socketTuple]bool, services map[uint32]boo
 				return len(matches) == 0
 			}
 			if !known || !services[uid] {
+				if hunting && services[uid] {
+					name := hunterText(comm, 64)
+					if name != "" {
+						findings = append(findings, sighting{event: defenseEvent{IP: remote.Addr()}, activity: hunterItem{
+							"type": "egress", "process": name, "account": "service", "port": remote.Port()}})
+						delete(matches, inode)
+						return len(matches) == 0
+					}
+				}
 				return false
 			}
 			findings = append(findings, sighting{event: defenseEvent{IP: remote.Addr(), Kind: "process-egress",
@@ -191,7 +201,7 @@ func namedUIDs(names ...string) map[uint32]bool {
 	return result
 }
 
-func watchProcesses(ctx context.Context, input <-chan socketTuple, output chan<- sighting) {
+func watchProcesses(ctx context.Context, input <-chan socketTuple, output chan<- sighting, current func() profile) {
 	services := serviceUIDs()
 	web := namedUIDs("www-data", "nginx", "apache", "apache2", "php-fpm")
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -207,7 +217,11 @@ func watchProcesses(ctx context.Context, input <-chan socketTuple, output chan<-
 			}
 		case <-tick.C:
 			if len(pending) != 0 && (len(services) != 0 || len(web) != 0) {
-				for _, hit := range attribute("/proc", pending, services, os.Readlink, web) {
+				options := []map[uint32]bool{web}
+				if current().hunter != nil {
+					options = append(options, nil)
+				}
+				for _, hit := range attribute("/proc", pending, services, os.Readlink, options...) {
 					select {
 					case output <- hit:
 					default:

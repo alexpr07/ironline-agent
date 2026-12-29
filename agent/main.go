@@ -26,7 +26,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.5.4"
+const agentVersion = "0.5.10"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -162,11 +162,23 @@ func run(ctx context.Context, cfg config) error {
 	guard := newGuard(cfg)
 	files := make(chan fileFinding, 16)
 	postures := make(chan securityPosture, 1)
+	access := &wafLog{}
+	hunter := &hunterState{}
+	hunterPath := filepath.Join(filepath.Dir(quarantineDir), "hunter.json")
+	hunter.load(hunterPath, time.Now())
+	hunterDone := make(chan struct{})
+	go func() {
+		defer close(hunterDone)
+		hunter.persist(ctx, hunterPath)
+	}()
+	go watchHunterFiles(ctx, cfg.scanPaths, guard.current, hunter)
 	go watchMalware(ctx, cfg.scanPaths, guard.current, files)
 	go watchPosture(ctx, cfg.scanPaths, postures)
 	go func() {
 		var findings []fileFinding
 		var posture *securityPosture
+		wafPending := make(map[string]wafPendingEvent)
+		var listenerBaseline map[string]bool
 		for {
 			select {
 			case <-ctx.Done():
@@ -181,24 +193,65 @@ func run(ctx context.Context, cfg config) error {
 					findings = append(findings, first)
 				}
 			case data := <-reports:
+				p := guard.current()
 				if data.Mode != "off" {
+					data.WAFStatus = access.late(wafPending, time.Now())
+					if p.hunter != nil {
+						data.HunterFeedback = hunter.pendingFeedback()
+					}
 					if listeners, truncated := snapshotListeners("/proc", os.Readlink); listeners != nil {
 						data.Listeners, data.ListenersTruncated = &listeners, truncated
+						if p.hunter != nil && !truncated {
+							next := make(map[string]bool, len(listeners))
+							for _, port := range listeners {
+								key := fmt.Sprintf("%s/%d", port.Proto, port.Port)
+								next[key] = true
+								if listenerBaseline != nil && !listenerBaseline[key] {
+									process := hunterText(port.Comm, 64)
+									if process == "" {
+										process = "unknown"
+									}
+									hunter.add(hunterItem{"type": "listener", "protocol": port.Proto, "port": port.Port, "process": process}, netip.Addr{}, time.Now())
+								}
+							}
+							listenerBaseline = next
+						}
 					}
 					data.Posture = posture
 					if malwareMode(guard.current()) != "off" {
 						data.Malware = findings[:min(len(findings), 6)]
 					}
+				} else {
+					clear(wafPending)
+					listenerBaseline = nil
 				}
 				if err := api.submit(ctx, data); err != nil {
 					if ctx.Err() == nil {
 						log.Printf("sample upload failed: %v", err)
 					}
 				} else {
+					hunter.acknowledge(data.HunterFeedback)
+					for _, row := range data.WAFStatus {
+						delete(wafPending, row.ID)
+					}
+					record := func(hit *wafEvidence, ip netip.Addr) {
+						if hit != nil && hit.EventID != "" && (hit.Access == nil || !hit.Access.Linked) && len(wafPending) < 256 {
+							wafPending[hit.EventID] = wafPendingEvent{hit.At, ip}
+						}
+					}
+					for _, event := range data.Events {
+						record(event.WAF, event.IP)
+						for _, extra := range event.WAFMore {
+							record(extra, event.IP)
+						}
+					}
 					findings = findings[len(data.Malware):]
 					if data.Posture != nil {
 						posture = nil
 					}
+				}
+				if digest := hunter.investigation(p, time.Now()); digest != nil {
+					api.investigate(ctx, digest)
 				}
 			}
 		}
@@ -208,10 +261,10 @@ func run(ctx context.Context, cfg config) error {
 	sightings := make(chan sighting, 128)
 	flows := make(chan socketTuple, 128)
 	fastJobs := make(chan fastJob, 32)
-	go tailLogs(ctx, func() bool { return guard.current().mode != "off" }, sightings)
-	go watchProcesses(ctx, flows, sightings)
+	go tailLogs(ctx, guard.current, sightings, access, hunter)
+	go watchProcesses(ctx, flows, sightings, guard.current)
 	go serveDecoys(ctx, guard, sightings)
-	go serveWAF(ctx, cfg, guard, sightings)
+	go serveWAF(ctx, cfg, guard, sightings, hunter)
 	go func() {
 		defer close(syncDone)
 		poll(ctx, api, firewall, cfg, guard)
@@ -227,24 +280,30 @@ func run(ctx context.Context, cfg config) error {
 			}
 		}
 	}()
-	defer func() { cancel(); <-syncDone; <-fastDone }()
+	defer func() { cancel(); <-syncDone; <-fastDone; <-hunterDone }()
 
 	bucket := newBucket()
 	tracker := make(defenseTracker)
 	var events []defenseEvent
+	wafBudget := 24
 	observe := func(hit sighting, current profile) {
+		if hit.activity != nil {
+			if current.mode != "off" && current.hunter != nil && !current.allows(hit.event.IP, "out") {
+				hunter.add(hit.activity, netip.Addr{}, time.Now())
+			}
+			return
+		}
 		if !current.accepts(hit.event) {
 			return
 		}
 		now := time.Now()
 		event, fast, ok := tracker.observe(hit, now)
-		if !ok {
-			return
-		}
-		if len(events) < 24 {
+		if hit.event.WAF != nil {
+			events = collectWAF(events, hit.event, &wafBudget)
+		} else if ok && len(events) < 24 {
 			events = append(events, event)
 		}
-		if fast && current.mode == "enforce" {
+		if ok && fast && current.mode == "enforce" {
 			select {
 			case fastJobs <- fastJob{event, now}:
 			default:
@@ -290,12 +349,26 @@ func run(ctx context.Context, cfg config) error {
 			}
 			data := bucket.report(actual)
 			data.Events = events
+			for i := range data.Events {
+				enrich := func(hit *wafEvidence) *wafEvidence {
+					context := *hit
+					context.Access = access.correlate(data.Events[i].IP, context)
+					return &context
+				}
+				if hit := data.Events[i].WAF; hit != nil {
+					data.Events[i].WAF = enrich(hit)
+					for j, extra := range data.Events[i].WAFMore {
+						data.Events[i].WAFMore[j] = enrich(extra)
+					}
+				}
+			}
 			select {
 			case reports <- data:
 			default:
 				log.Print("sample upload queue full; dropped stale window")
 			}
 			bucket = newBucket()
+			wafBudget = 24
 			events = nil
 		}
 	}

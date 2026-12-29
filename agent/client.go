@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/netip"
 	"regexp"
@@ -39,6 +40,7 @@ func (c *client) request(ctx context.Context, method, path string, body []byte) 
 	if path == "/api/agent/policy" {
 		req.Header.Set("X-IronLine-Shared-Threats", "1")
 	}
+	req.Header.Set("X-IronLine-Hunter", "1")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -66,12 +68,26 @@ func (c *client) submit(ctx context.Context, data report) error {
 	return nil
 }
 
+func (c *client) investigate(ctx context.Context, data []byte) {
+	res, err := c.request(ctx, http.MethodPost, "/api/agent/investigate", data)
+	if err != nil {
+		log.Printf("investigation upload failed: %v", err)
+		return
+	}
+	defer res.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(res.Body, 1024))
+	if res.StatusCode != http.StatusAccepted {
+		log.Printf("investigation upload failed: control plane returned HTTP %d", res.StatusCode)
+	}
+}
+
 type networkRule struct {
 	Prefix            netip.Prefix
 	Action, Direction string
 }
 
 type remotePolicy struct {
+	Hunter        *hunterPolicy
 	Mode          string
 	Role          string
 	Decoys        bool
@@ -82,6 +98,8 @@ type remotePolicy struct {
 	Rules         []networkRule
 	SharedSubnets []netip.Prefix
 	MalwareHashes map[string]struct{}
+	MalwareSafe   map[string]struct{}
+	HunterBlocked []string
 }
 
 func (c *client) policy(ctx context.Context) (remotePolicy, error) {
@@ -102,20 +120,23 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		return remotePolicy{}, errors.New("invalid policy size")
 	}
 	var policy struct {
-		Entitled      *bool       `json:"entitled"`
-		Mode          string      `json:"desired_mode"`
-		Role          string      `json:"role"`
-		Decoys        bool        `json:"decoy_ports"`
-		WAFMode       string      `json:"waf_mode"`
-		Malware       string      `json:"malware_scan"`
-		WAFExclusions []string    `json:"waf_exclusions"`
-		Indicators    []indicator `json:"indicators"`
+		Hunter        *hunterPolicy `json:"hunter"`
+		Entitled      *bool         `json:"entitled"`
+		Mode          string        `json:"desired_mode"`
+		Role          string        `json:"role"`
+		Decoys        bool          `json:"decoy_ports"`
+		WAFMode       string        `json:"waf_mode"`
+		Malware       string        `json:"malware_scan"`
+		WAFExclusions []string      `json:"waf_exclusions"`
+		Indicators    []indicator   `json:"indicators"`
 		SharedSubnets []struct {
 			CIDR      string `json:"cidr"`
 			Direction string `json:"direction"`
 			TTL       int    `json:"ttl"`
 		} `json:"shared_subnets"`
 		MalwareHashes []string `json:"malware_hashes"`
+		MalwareSafe   []string `json:"malware_safe"`
+		HunterBlocked []string `json:"hunter_blocked"`
 		Rules         []struct {
 			Kind, Action, Direction, Value string
 		} `json:"custom_rules"`
@@ -136,6 +157,31 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		return remotePolicy{}, errors.New("invalid server role")
 	}
 	result := remotePolicy{Mode: policy.Mode, Role: policy.Role, Decoys: policy.Decoys && policy.Mode != "off", Indicators: policy.Indicators}
+	if len(policy.MalwareSafe) > 100 || len(policy.HunterBlocked) > 200 {
+		return remotePolicy{}, errors.New("invalid exception or investigation block set")
+	}
+	result.MalwareSafe = make(map[string]struct{}, len(policy.MalwareSafe))
+	for _, hash := range policy.MalwareSafe {
+		if !fingerprintPattern.MatchString(hash) {
+			return remotePolicy{}, errors.New("invalid malware exception")
+		}
+		result.MalwareSafe[hash] = struct{}{}
+	}
+	result.HunterBlocked = policy.HunterBlocked
+	if h := policy.Hunter; h != nil {
+		if h.DigestSeconds < 15 || h.DigestSeconds > 86400 || h.LearningSeconds < 0 || h.LearningSeconds > 30*86400 || h.MaxItems <= 0 || h.MaxItems > 256 ||
+			h.MaxBytes <= 0 || h.MaxBytes > maxBody || h.BaselineVisitors <= 0 || h.BaselineVisitors > 128 ||
+			len(h.Signatures) > 512 || result.Mode == "off" {
+			return remotePolicy{}, errors.New("invalid investigation policy")
+		}
+		for _, sig := range h.Signatures {
+			if !fingerprintPattern.MatchString(sig.ID) || len(sig.Literal) == 0 || len(sig.Literal) > 256 ||
+				(sig.Field != "route" && sig.Field != "parameter_name" && sig.Field != "user_agent") {
+				return remotePolicy{}, errors.New("invalid learned indicator")
+			}
+		}
+		result.Hunter = h
+	}
 	if policy.WAFMode == "" {
 		policy.WAFMode = "off"
 	}

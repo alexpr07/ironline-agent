@@ -74,6 +74,10 @@ function ironline_check(r)
             ["Cookie"] = pass_cookie(r.headers_in["Cookie"]),
         },
     })
+    local event = ok and headers and headers["x-ironline-event"]
+    if event and #event == 26 and event:match("^[A-Z2-7]+$") then
+        r.subprocess_env["IRONLINE_WAF_EVENT"] = event
+    end
     if ok and tonumber(status) == 403 then return 403 end
     if ok and tonumber(status) == 429 and headers and headers["x-ironline-challenge"] == "1" then
         r.headers_out["Cache-Control"] = "no-store"

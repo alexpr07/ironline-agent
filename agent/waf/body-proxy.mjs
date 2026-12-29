@@ -24,7 +24,7 @@ function check(agentPort, req, peer, body) {
       headers: {
         'X-Real-IP': peer, 'X-Original-URI': req.url, 'X-Original-Method': req.method,
         'X-Original-Host': metadata(req.headers.host), 'User-Agent': metadata(req.headers['user-agent']),
-        ...(body && { 'Content-Length': body.length })
+        ...(body && { 'Content-Length': body.length, 'Content-Type': metadata(req.headers['content-type']) })
       }
     }, (reply) => {
       resolve(reply.statusCode === 403);

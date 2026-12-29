@@ -1,5 +1,21 @@
 # Local WAF integration
 
+### Apache response evidence
+
+Install the updated `apcheck.lua` and add the `CustomLog` line from `apache.conf`
+inside each protected virtual host. Keep your normal access logs. On RHEL-family
+distributions use `/var/log/httpd/ironline-evidence.log`. The dedicated log records
+only an agent-generated event ID and final HTTP status, not visitor headers or
+payloads. This links the response even when regular access logs show a Cloudflare
+edge address. Include the file in your normal log rotation.
+
+Agent v0.5.8 uses that same status-only log for investigation traffic, including
+unusual requests that matched no fixed rule. The Lua hook supplies the trusted
+visitor, method, site and request target locally; the dedicated log supplies the
+final response. This also works when ordinary access logs still show CDN
+addresses. Keep trusted proxy configuration in place.
+
+
 Start in Local WAF **Monitor** in `/app`. Enable **Enforce** after verifying benign application actions. Global firewall **Off** stops the listener; firewall **Monitor** can enforce HTTP decisions but cannot add kernel drops. `IRONLINE_WAF_LISTEN` defaults to `/run/ironline/waf.sock` (group `www-data`, override with `IRONLINE_WAF_GROUP`). For loopback examples set `IRONLINE_WAF_LISTEN=127.0.0.1:9099` in `/etc/ironline/config` and restart the agent. Never expose either check endpoint or bridge publicly. Treat local processes and the selected socket group as trusted.
 
 | Integration | File / behavior |
@@ -24,6 +40,6 @@ The hook skips plain, query-free GET/HEAD requests with common static asset exte
 
 Caddy/Traefik native forward authentication can block if the **bridge itself** is down. The standard Nginx `auth_request` and Apache Lua pre-handler examples inspect URI and selected headers only; consuming the request stream there can break the application. For a **reverse-proxy** deployment, optionally run `node body-proxy.mjs` locally and use `nginx-body.conf` or `apache-body.conf` instead. The proxy defaults to loopback port 9101, the application to loopback port 3000, and the agent to loopback port 9099; override with `IRONLINE_BODY_PROXY_PORT`, `IRONLINE_APP_PORT`, or `IRONLINE_WAF_PORT`. Use trusted client IP handling at the front proxy and overwrite `X-IronLine-Client-IP` there. Do not expose any of these loopback ports publicly.
 
-The optional body proxy inspects uncompressed form, JSON, and text bodies with a known length up to 16 KiB, then forwards the exact bytes if permitted. Larger, compressed, multipart, or unknown-length uploads are inspected by metadata only. This example supports Monitor/Enforce, not Browser Challenge, WebSocket upgrades, or applications served directly by Apache. The WAF check fails open on an agent error/timeout; if the body proxy itself stops, the application route is unavailable unless the operator configures a fallback. Validate the configuration with your application's uploads before enabling Enforce. Bodies stay local and are never sent in telemetry.
+The optional body proxy inspects uncompressed form, JSON, and text bodies with a known length up to 16 KiB, then forwards the exact bytes if permitted. Larger, compressed, multipart, or unknown-length uploads are inspected by metadata only. This example supports Monitor/Enforce, not Browser Challenge, WebSocket upgrades, or applications served directly by Apache. The WAF check fails open on an agent error/timeout; if the body proxy itself stops, the application route is unavailable unless the operator configures a fallback. Validate the configuration with your application's uploads before enabling Enforce. Full bodies stay local; detected matches can send a field name and short signature excerpt to the account's console.
 
 Always overwrite client IP and original request headers from trusted proxy metadata. Configure trusted-proxy handling first when behind a CDN; never trust arbitrary user-supplied forwarding headers. Verify that the proxy host is not listening on publicly reachable ports 9099 or 9100. If a TCP firewall is in front of a CDN, a local nftables entry for the observed client IP won't block the CDN's network packets; the HTTP decision still applies.

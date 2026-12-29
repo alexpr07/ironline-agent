@@ -30,7 +30,7 @@ var paths = map[string]logKind{
 }
 
 var sshFailure = regexp.MustCompile(`\bsshd(?:-session)?\[\d+\]: (?:Failed password for |Invalid user ).* from ([0-9A-Fa-f:.]+) port \d+(?: |$)`)
-var accessLine = regexp.MustCompile(`^(\S+) \S+ \S+ \[[^\]]+\] "\S+ ([^ "]+) [^"]*" (\d{3})(?: |$)`)
+var accessLine = regexp.MustCompile(`^(?:\S+ )?(\S+) \S+ \S+ \[([^\]]+)\] "(\S+) ([^ "]+) [^"]*" (\d{3})(?: |$)`)
 var mysqlFailure = regexp.MustCompile(`Access denied for user '[^']*'@'([0-9A-Fa-f:.]+)'`)
 var pgPeer = regexp.MustCompile(`(?:^|\s)([0-9A-Fa-f:.]+)\(\d+\)(?:\s|$)|(?:^|\s)host=([0-9A-Fa-f:.]+)(?:\s|$)`)
 var mailAuth = regexp.MustCompile(`(?i)\bpostfix/(?:submission/|smtps/)?smtpd\[\d+\]: warning: [^\s\[]*\[([0-9a-f:.]+)\]: SASL [A-Z0-9_-]+ authentication failed\b`)
@@ -38,9 +38,10 @@ var mailReject = regexp.MustCompile(`(?i)\bpostfix/(?:submission/|smtps/)?smtpd\
 var mailBounce = regexp.MustCompile(`(?i)\bpostfix/smtp\[\d+\]: [A-Z0-9]+: .*?\brelay=[^\s\[]*\[([0-9a-f:.]+)\]:(25|465|587), .*?\bstatus=bounced\b`)
 
 type sighting struct {
-	event defenseEvent
-	path  [32]byte
-	fast  bool
+	activity hunterItem
+	event    defenseEvent
+	path     [32]byte
+	fast     bool
 }
 
 func logSighting(kind logKind, line string) (sighting, bool) {
@@ -78,10 +79,10 @@ func logSighting(kind logKind, line string) (sighting, bool) {
 		hit.event.Kind = "mail-spam-burst"
 	case webLog:
 		m := accessLine.FindStringSubmatch(line)
-		if m == nil || !strings.HasPrefix(m[2], "/") {
+		if m == nil || !strings.HasPrefix(m[4], "/") {
 			return hit, false
 		}
-		path, _, _ := strings.Cut(m[2], "?")
+		path, _, _ := strings.Cut(m[4], "?")
 		path, err := url.PathUnescape(path)
 		if err != nil {
 			return hit, false
@@ -97,7 +98,7 @@ func logSighting(kind logKind, line string) (sighting, bool) {
 		switch {
 		case sensitive:
 			hit.event.Signal = "sensitive"
-		case m[3] == "400" || m[3] == "401" || m[3] == "403" || m[3] == "404" || m[3] == "500":
+		case m[5] == "400" || m[5] == "401" || m[5] == "403" || m[5] == "404" || m[5] == "500":
 			hit.event.Signal = "errors"
 		default:
 			return hit, false
@@ -161,23 +162,38 @@ func (c *logCursor) read(path string, initial, enabled bool, buffer []byte, emit
 	}
 }
 
-func tailLogs(ctx context.Context, enabled func() bool, output chan<- sighting) {
+func tailLogs(ctx context.Context, current func() profile, output chan<- sighting, access *wafLog, hunter *hunterState) {
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	cursors := make(map[string]*logCursor)
 	buffer := make([]byte, 16384)
 	initial := true
 	for {
-		active := enabled()
+		p := current()
+		active := p.mode != "off"
+		collectAccess := active && activeWAF(p.wafMode) && time.Now().Before(p.wafUntil)
 		found := make(map[string]bool)
 		read := func(path string, kind logKind) {
+			if found[path] {
+				return
+			}
 			found[path] = true
 			cursor := cursors[path]
+			skipExisting := initial || cursor == nil && kind == webLog
 			if cursor == nil {
 				cursor = &logCursor{}
 				cursors[path] = cursor
 			}
-			cursor.read(path, initial, active, buffer, func(line string) {
+			cursor.read(path, skipExisting, active, buffer, func(line string) {
+				if kind == webLog && collectAccess {
+					access.add(line)
+				}
+				if (kind == webLog || kind == authLog) && p.hunter != nil && active {
+					if kind == webLog && hunter.linkWeb(line, time.Now()) {
+						return
+					}
+					hunter.log(kind, line, p)
+				}
 				if hit, ok := logSighting(kind, line); ok {
 					select {
 					case output <- hit:
@@ -188,6 +204,16 @@ func tailLogs(ctx context.Context, enabled func() bool, output chan<- sighting) 
 		}
 		for path, kind := range paths {
 			read(path, kind)
+		}
+		if collectAccess || active && p.hunter != nil {
+			for _, pattern := range []string{"/var/log/apache2/*access*.log", "/var/log/httpd/*access_log", "/var/log/nginx/*access*.log"} {
+				matches, _ := filepath.Glob(pattern)
+				for _, path := range matches[:min(len(matches), 128)] {
+					read(path, webLog)
+				}
+			}
+			read("/var/log/apache2/ironline-evidence.log", webLog)
+			read("/var/log/httpd/ironline-evidence.log", webLog)
 		}
 		pg, _ := filepath.Glob("/var/log/postgresql/*.log")
 		for _, path := range pg[max(0, len(pg)-12):] {
