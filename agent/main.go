@@ -26,7 +26,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.3"
+const agentVersion = "0.6.4"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -478,7 +478,7 @@ func (s *firewallState) apply(ctx context.Context, firewall nft, cfg config, pol
 	}
 	if policy.Mode == "enforce" {
 		rows := filterPolicy(policy.Indicators, cfg.allow, controls, elapsed)
-		current := policyProfile(s.mode, cfg, policy, controls, time.Now().Add(25*time.Second))
+		current := policyProfile(s.mode, cfg, policy, controls, time.Now().Add(leaseDuration(policy)))
 		rows = s.mergeLocal(rows, current, time.Now())
 		if err := firewall.replace(ctx, rows); err != nil {
 			s.rebuild = true
@@ -510,10 +510,20 @@ func (s *firewallState) mergeLocal(rows []block, current profile, now time.Time)
 	return rows
 }
 
+func suppressLearningIPs(policy *remotePolicy) {
+	policy.Indicators = slices.DeleteFunc(policy.Indicators, func(row indicator) bool {
+		return row.Direction == "in" && slices.Contains(policy.HunterOnly, row.IP)
+	})
+	policy.HunterBlocked = slices.DeleteFunc(policy.HunterBlocked, func(ip string) bool {
+		return slices.Contains(policy.HunterOnly, ip)
+	})
+}
+
 func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *defenseGuard, hunter *hunterState, hunterPath string, health *healthClock) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var next time.Time
+	interval := 10 * time.Second
 	lastMode := "off"
 	for {
 		started := time.Now()
@@ -523,8 +533,8 @@ func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *def
 			}
 		}
 		if !started.Before(next) {
-			next = started.Add(10 * time.Second)
-			deadline := started.Add(9 * time.Second)
+			next = started.Add(interval)
+			deadline := started.Add(interval - time.Second)
 			if guard.state.mode == "enforce" && guard.lease.Before(deadline) {
 				deadline = guard.lease
 			}
@@ -536,12 +546,7 @@ func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *def
 						hunter.save(hunterPath, started)
 					}
 				} else if hunter.learning(policy.Hunter, started) {
-					policy.Indicators = slices.DeleteFunc(policy.Indicators, func(row indicator) bool {
-						return row.Source == "account" && row.Direction == "in" && slices.Contains(policy.HunterOnly, row.IP)
-					})
-					policy.HunterBlocked = slices.DeleteFunc(policy.HunterBlocked, func(ip string) bool {
-						return slices.Contains(policy.HunterOnly, ip)
-					})
+					suppressLearningIPs(&policy)
 				}
 			}
 			var controls []netip.Addr
@@ -553,6 +558,10 @@ func poll(ctx context.Context, api *client, firewall nft, cfg config, guard *def
 				log.Print("enforce requested but IRONLINE_ALLOW is empty; staying in monitor mode")
 			}
 			if err == nil {
+				interval = time.Duration(policy.PollAfter) * time.Second
+				if interval < 10*time.Second || interval > 120*time.Second {
+					interval = 10 * time.Second
+				}
 				err = guard.sync(request, firewall, cfg, policy, controls, started)
 				if err == nil && policy.Authorized {
 					health.policySynced(time.Now())

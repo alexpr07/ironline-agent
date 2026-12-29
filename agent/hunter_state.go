@@ -33,6 +33,7 @@ func (h *hunterState) bindEnrollment(value string) {
 		h.next = 0
 	}
 	if h.enrollment != "" && h.enrollment != value {
+		clear(h.behavior)
 		h.pending, h.reviewed, h.aged = nil, nil, nil
 		h.ready, h.lastSubmit, h.saturated = time.Time{}, time.Time{}, time.Time{}
 		h.baseline, h.visitors, h.logins, h.pendingWeb = nil, nil, nil, nil

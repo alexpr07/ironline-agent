@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,14 +22,34 @@ type hunterSignature struct {
 	ID, Field, Literal string
 }
 
+type hunterCondition struct {
+	Method    string `json:"method"`
+	Parameter string `json:"parameter,omitempty"`
+}
+
+var hunterParameter = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{1,30}$`)
+
+func (c *hunterCondition) UnmarshalJSON(raw []byte) error {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || json.Unmarshal(fields["method"], &c.Method) != nil ||
+		wafMethod(c.Method) == "" || (len(fields) != 1 && len(fields) != 2) {
+		return fmt.Errorf("invalid learned method")
+	}
+	if len(fields) == 2 && (json.Unmarshal(fields["parameter"], &c.Parameter) != nil || !hunterParameter.MatchString(c.Parameter)) {
+		return fmt.Errorf("invalid learned parameter")
+	}
+	return nil
+}
+
 type hunterPolicy struct {
-	DigestSeconds    int               `json:"digest_seconds"`
-	LearningSeconds  int               `json:"learning_seconds"`
-	MaxItems         int               `json:"max_items"`
-	MaxBytes         int               `json:"max_bytes"`
-	BaselineVisitors int               `json:"baseline_visitors"`
-	Signatures       []hunterSignature `json:"signatures"`
-	Enforce          bool              `json:"enforce"`
+	DigestSeconds    int                        `json:"digest_seconds"`
+	LearningSeconds  int                        `json:"learning_seconds"`
+	MaxItems         int                        `json:"max_items"`
+	MaxBytes         int                        `json:"max_bytes"`
+	BaselineVisitors int                        `json:"baseline_visitors"`
+	Signatures       []hunterSignature          `json:"signatures"`
+	Conditions       map[string]hunterCondition `json:"conditions,omitempty"`
+	Enforce          bool                       `json:"enforce"`
 }
 
 type hunterFeedback struct {
@@ -49,25 +70,38 @@ type hunterVisitor struct {
 }
 
 type hunterState struct {
-	mu         sync.Mutex
-	saveMu     sync.Mutex
-	digestMu   sync.Mutex
-	siteRoots  map[string]string
-	rows       [8192]hunterObservation
-	next       int
-	baseline   map[hunterWebKey]time.Time
-	saturated  time.Time
-	logins     map[string]time.Time
-	pendingWeb map[string]hunterObservation
-	visitors   map[netip.Addr]hunterVisitor
-	reviewed   map[string]time.Time
-	aged       map[string]time.Time
-	feedback   map[hunterFeedback]time.Time
-	sent       map[hunterFeedback]bool
-	lastSubmit time.Time
-	pending    []hunterDelivery
-	enrollment string
-	ready      time.Time
+	mu            sync.Mutex
+	saveMu        sync.Mutex
+	digestMu      sync.Mutex
+	siteRoots     map[string]string
+	rows          [8192]hunterObservation
+	next          int
+	baseline      map[hunterWebKey]time.Time
+	saturated     time.Time
+	logins        map[string]time.Time
+	pendingWeb    map[string]hunterObservation
+	visitors      map[netip.Addr]hunterVisitor
+	reviewed      map[string]time.Time
+	aged          map[string]time.Time
+	feedback      map[hunterFeedback]time.Time
+	sent          map[hunterFeedback]bool
+	lastSubmit    time.Time
+	pending       []hunterDelivery
+	enrollment    string
+	ready         time.Time
+	behavior      map[netip.Addr]hunterBehavior
+	behaviorEpoch uint64
+}
+
+type hunterDenial struct {
+	id string
+	at time.Time
+}
+
+type hunterBehavior struct {
+	hits  [3]hunterDenial
+	count int
+	until time.Time
 }
 
 type hunterWebKey struct {
@@ -367,6 +401,10 @@ func hunterMatches(sig hunterSignature, route string, params []string, ua string
 }
 
 func (h *hunterState) learned(p profile, uri, ua string, ip netip.Addr, now time.Time) bool {
+	return h.learnedRequest(p, uri, "", ua, ip, now)
+}
+
+func (h *hunterState) learnedRequest(p profile, uri, method, ua string, ip netip.Addr, now time.Time) bool {
 	if p.hunter == nil || p.hunter.BaselineVisitors <= 0 || len(p.hunter.Signatures) == 0 || p.allows(ip, "in") {
 		return false
 	}
@@ -374,6 +412,18 @@ func (h *hunterState) learned(p profile, uri, ua string, ip netip.Addr, now time
 	ua = hunterText(ua, 200)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if p.hunterEpoch < h.behaviorEpoch {
+		return false
+	}
+	if h.behaviorEpoch != p.hunterEpoch {
+		clear(h.behavior)
+		h.behaviorEpoch = p.hunterEpoch
+	}
+	enforcing := p.hunter.Enforce && p.mode == "enforce" && p.wafMode == "enforce"
+	tracking := enforcing && p.hunter.Conditions != nil && wafMethod(method) != "" && now.Before(p.wafUntil)
+	if tracking && h.behaviorDenied(p.hunter, ip, now) {
+		return true
+	}
 	if h.feedback == nil {
 		h.feedback = make(map[hunterFeedback]time.Time)
 	}
@@ -381,34 +431,110 @@ func (h *hunterState) learned(p profile, uri, ua string, ip netip.Addr, now time
 		if !hunterMatches(sig, route, params, ua) {
 			continue
 		}
-		routine := make(map[netip.Addr]bool)
-		successes := make(map[netip.Addr]bool)
-		for row, at := range h.baseline {
-			if now.Sub(at) > 24*time.Hour {
+		if condition, ok := p.hunter.Conditions[sig.ID]; ok {
+			if wafMethod(method) != condition.Method || (condition.Parameter != "" && !slices.Contains(params, condition.Parameter)) {
 				continue
 			}
-			successes[row.IP] = true
-			if hunterMatches(sig, row.Route, strings.Split(row.Params, "\x00"), row.UA) {
-				routine[row.IP] = true
-			}
-		}
-		refusal := hunterFeedback{sig.ID, "", true}
-		if len(routine) >= p.hunter.BaselineVisitors || !h.feedback[refusal].IsZero() {
-			h.feedback[refusal] = now
+		} else if p.hunter.Conditions != nil && sig.Field == "user_agent" {
 			continue
 		}
-		if len(successes) < p.hunter.BaselineVisitors || now.Sub(h.saturated) <= 24*time.Hour ||
-			now.Sub(h.ready) < time.Duration(max(p.hunter.DigestSeconds, p.hunter.LearningSeconds))*time.Second {
+		if !h.signatureEligible(p.hunter, sig, now) {
 			continue
 		}
 		if len(h.feedback) < 200 {
 			h.feedback[hunterFeedback{sig.ID, fmt.Sprintf("%x", sha256.Sum256([]byte(ip.String()))), false}] = now
 		}
-		if p.hunter.Enforce && p.mode == "enforce" && p.wafMode == "enforce" {
+		if enforcing {
+			if tracking {
+				h.recordDenial(ip, sig.ID, now)
+			}
 			return true
 		}
 	}
 	return false
+}
+
+func (h *hunterState) signatureEligible(policy *hunterPolicy, sig hunterSignature, now time.Time) bool {
+	routine := make(map[netip.Addr]bool)
+	successes := make(map[netip.Addr]bool)
+	refusal := hunterFeedback{sig.ID, "", true}
+	if !h.feedback[refusal].IsZero() {
+		h.feedback[refusal] = now
+		return false
+	}
+	for row, at := range h.baseline {
+		if now.Sub(at) > 24*time.Hour {
+			continue
+		}
+		if len(successes) < policy.BaselineVisitors {
+			successes[row.IP] = true
+		}
+		if hunterMatches(sig, row.Route, strings.Split(row.Params, "\x00"), row.UA) {
+			routine[row.IP] = true
+			if len(routine) >= policy.BaselineVisitors {
+				if h.feedback == nil {
+					h.feedback = make(map[hunterFeedback]time.Time)
+				}
+				h.feedback[refusal] = now
+				return false
+			}
+		}
+	}
+	return len(successes) >= policy.BaselineVisitors && now.Sub(h.saturated) > 24*time.Hour &&
+		!h.ready.IsZero() && now.Sub(h.ready) >= time.Duration(max(policy.DigestSeconds, policy.LearningSeconds))*time.Second
+}
+
+func (h *hunterState) behaviorDenied(policy *hunterPolicy, ip netip.Addr, now time.Time) bool {
+	entry := h.behavior[ip]
+	if !now.Before(entry.until) {
+		return false
+	}
+	for index, hit := range entry.hits[:entry.count] {
+		if slices.ContainsFunc(entry.hits[:index], func(previous hunterDenial) bool { return previous.id == hit.id }) {
+			continue
+		}
+		i := slices.IndexFunc(policy.Signatures, func(sig hunterSignature) bool { return sig.ID == hit.id })
+		if i < 0 || !h.signatureEligible(policy, policy.Signatures[i], now) {
+			delete(h.behavior, ip)
+			return false
+		}
+	}
+	return true
+}
+
+func (h *hunterState) recordDenial(ip netip.Addr, id string, now time.Time) {
+	entry := h.behavior[ip]
+	if !entry.until.IsZero() {
+		entry = hunterBehavior{}
+	}
+	if entry.count == 0 && len(h.behavior) >= 512 {
+		for peer, old := range h.behavior {
+			if !now.Before(old.until) && !now.Before(old.hits[old.count-1].at.Add(time.Minute)) {
+				delete(h.behavior, peer)
+			}
+		}
+		if len(h.behavior) >= 512 {
+			return
+		}
+	}
+	for entry.count > 0 && !now.Before(entry.hits[0].at.Add(time.Minute)) {
+		copy(entry.hits[:], entry.hits[1:])
+		entry.count--
+	}
+	entry.hits[entry.count] = hunterDenial{id, now}
+	entry.count++
+	if entry.count == 3 {
+		if entry.hits[0].id != id || entry.hits[1].id != id {
+			entry.until = now.Add(15 * time.Minute)
+		} else {
+			copy(entry.hits[:], entry.hits[1:])
+			entry.count--
+		}
+	}
+	if h.behavior == nil {
+		h.behavior = make(map[netip.Addr]hunterBehavior)
+	}
+	h.behavior[ip] = entry
 }
 
 func (h *hunterState) pendingFeedback() []hunterFeedback {

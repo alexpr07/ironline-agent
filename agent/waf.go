@@ -130,12 +130,16 @@ func wafPeer(r *http.Request) netip.Addr {
 }
 
 func wafHandler(current func() profile, output chan<- sighting, hunting ...*hunterState) http.Handler {
+	return wafHandlerWithClock(current, output, time.Now, hunting...)
+}
+
+func wafHandlerWithClock(current func() profile, output chan<- sighting, clock func() time.Time, hunting ...*hunterState) http.Handler {
 	challenges := newWAFChallenges()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		p := current()
 		if r.URL.Path == "/challenge" || r.URL.Path == "/challenge/verify" {
-			if p.mode == "off" || p.wafMode != "challenge" || !time.Now().Before(p.wafUntil) {
+			if p.mode == "off" || p.wafMode != "challenge" || !clock().Before(p.wafUntil) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -150,7 +154,7 @@ func wafHandler(current func() profile, output chan<- sighting, hunting ...*hunt
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
-		if p.mode == "off" || !activeWAF(p.wafMode) || !time.Now().Before(p.wafUntil) {
+		if p.mode == "off" || !activeWAF(p.wafMode) || !clock().Before(p.wafUntil) {
 			return
 		}
 		ip := wafPeer(r)
@@ -169,36 +173,42 @@ func wafHandler(current func() profile, output chan<- sighting, hunting ...*hunt
 		}
 		hints := []string{r.Header.Get("X-Original-Method"), r.UserAgent(), wafField(r, "X-Original-Host", "X-Forwarded-Host"), r.Host}
 		latest := current()
-		if time.Now().Before(latest.wafUntil) && latest.denies(ip) {
+		if clock().Before(latest.wafUntil) && latest.denies(ip) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
 		signal, surface := inspectWAF(uri, hints, body)
 		if signal == "" && len(hunting) != 0 && public(ip) && r.Context().Err() == nil {
 			latest := current()
-			if latest.mode != "off" && activeWAF(latest.wafMode) && time.Now().Before(latest.wafUntil) &&
-				!excludedWAF(uri, latest.wafExclusions) && hunting[0].learned(latest, uri, r.UserAgent(), ip, time.Now()) {
+			now := clock()
+			method := ""
+			if len(r.Header.Values("X-Original-Method")) == 1 {
+				method = hints[0]
+			}
+			if latest.mode != "off" && activeWAF(latest.wafMode) && now.Before(latest.wafUntil) &&
+				!excludedWAF(uri, latest.wafExclusions) && hunting[0].learnedRequest(latest, uri, method, hints[1], ip, now) &&
+				latest.hunterEpoch == current().hunterEpoch {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
-			if latest.hunter != nil && latest.mode != "off" && time.Now().Before(latest.wafUntil) && !latest.allows(ip, "in") &&
+			if latest.hunter != nil && latest.mode != "off" && now.Before(latest.wafUntil) && !latest.allows(ip, "in") &&
 				!excludedWAF(uri, latest.wafExclusions) {
-				if id := hunting[0].webCheck(ip, uri, hints[0], hints[2], hints[1], time.Now()); id != "" {
+				if id := hunting[0].webCheck(ip, uri, hints[0], hints[2], hints[1], now); id != "" {
 					w.Header().Set("X-IronLine-Event", id)
 				}
 			}
 		}
-		if signal == "" || r.Context().Err() != nil || !time.Now().Before(p.wafUntil) {
+		if signal == "" || r.Context().Err() != nil || !clock().Before(p.wafUntil) {
 			return
 		}
 		latest = current()
-		if latest.mode == "off" || latest.wafMode == "off" || !time.Now().Before(latest.wafUntil) ||
+		if latest.mode == "off" || latest.wafMode == "off" || !clock().Before(latest.wafUntil) ||
 			excludedWAF(uri, latest.wafExclusions) ||
 			ip.IsValid() && (inPrefixes(ip, latest.local) || public(ip) && latest.allows(ip, "in")) {
 			return
 		}
 		blocked := latest.wafMode == "enforce"
-		now := time.Now()
+		now := clock()
 		status := http.StatusOK
 		if blocked {
 			status = http.StatusForbidden

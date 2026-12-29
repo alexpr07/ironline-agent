@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,7 @@ type profile struct {
 	malwareHashes map[string]struct{}
 	malwareSafe   map[string]struct{}
 	hunter        *hunterPolicy
+	hunterEpoch   uint64
 	hunterBlocked map[netip.Addr]bool
 	subnets       []netip.Prefix
 }
@@ -218,6 +220,14 @@ func newGuard(cfg config) *defenseGuard {
 
 func (g *defenseGuard) current() profile { return g.view.Load().(profile) }
 
+func leaseDuration(policy remotePolicy) time.Duration {
+	seconds := policy.PollAfter
+	if seconds < 10 || seconds > 120 {
+		seconds = 10
+	}
+	return time.Duration(seconds*2+5) * time.Second
+}
+
 func (g *defenseGuard) sync(ctx context.Context, fw nft, cfg config, policy remotePolicy, controls []netip.Addr, started time.Time) error {
 	g.Lock()
 	defer g.Unlock()
@@ -225,11 +235,23 @@ func (g *defenseGuard) sync(ctx context.Context, fw nft, cfg config, policy remo
 		g.lease = time.Time{}
 		return err
 	}
-	g.view.Store(policyProfile(g.state.mode, cfg, policy, controls, started.Add(25*time.Second)))
+	previous := g.current()
+	next := policyProfile(g.state.mode, cfg, policy, controls, started.Add(leaseDuration(policy)))
+	next.hunterEpoch = hunterPolicyEpoch(previous, next, started)
+	g.view.Store(next)
 	if g.state.mode == "enforce" {
-		g.lease = started.Add(25 * time.Second)
+		g.lease = started.Add(leaseDuration(policy))
 	}
 	return nil
+}
+
+func hunterPolicyEpoch(a, b profile, now time.Time) uint64 {
+	if !now.Before(a.wafUntil) || a.mode != b.mode || a.wafMode != b.wafMode ||
+		!reflect.DeepEqual(a.hunter, b.hunter) || !reflect.DeepEqual(a.wafExclusions, b.wafExclusions) ||
+		!reflect.DeepEqual(a.local, b.local) || !reflect.DeepEqual(a.rules, b.rules) || !reflect.DeepEqual(a.controls, b.controls) {
+		return a.hunterEpoch + 1
+	}
+	return a.hunterEpoch
 }
 
 func policyProfile(mode string, cfg config, policy remotePolicy, controls []netip.Addr, until time.Time) profile {

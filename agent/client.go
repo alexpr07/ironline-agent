@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -47,6 +49,7 @@ func (c *client) request(ctx context.Context, method, path string, body []byte, 
 		}
 	}
 	req.Header.Set("X-IronLine-Hunter", "1")
+	req.Header.Set("X-IronLine-Shared-AI", "1")
 	if len(delivery) != 0 {
 		req.Header.Set("X-IronLine-Delivery", delivery[0])
 	}
@@ -103,6 +106,7 @@ type networkRule struct {
 }
 
 type remotePolicy struct {
+	PollAfter      int
 	Authorized     bool
 	UpdateChannel  string
 	UpdateVersion  string
@@ -161,6 +165,7 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 			TTL       int    `json:"ttl"`
 		} `json:"shared_subnets"`
 		MalwareHashes []string `json:"malware_hashes"`
+		PollAfter     int      `json:"poll_after"`
 		MalwareSafe   []string `json:"malware_safe"`
 		HunterBlocked []string `json:"hunter_blocked"`
 		HunterOnly    []string `json:"hunter_only"`
@@ -183,8 +188,12 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 	if policy.Role != "general" && policy.Role != "web" && policy.Role != "database" {
 		return remotePolicy{}, errors.New("invalid server role")
 	}
+	pollAfter := policy.PollAfter
+	if pollAfter < 10 || pollAfter > 120 {
+		pollAfter = 10
+	}
 	result := remotePolicy{Mode: policy.Mode, Role: policy.Role, Decoys: policy.Decoys && policy.Mode != "off", Indicators: policy.Indicators,
-		Authorized: *policy.Entitled, UpdateStatus: policy.UpdateStatus}
+		Authorized: *policy.Entitled, UpdateStatus: policy.UpdateStatus, PollAfter: pollAfter}
 	if result.Authorized && result.Mode != "off" {
 		result.UpdateChannel, result.UpdateVersion, result.UpdateRevision = policy.UpdateChannel, policy.UpdateVersion, policy.UpdateRevision
 	}
@@ -206,12 +215,23 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 			len(h.Signatures) > 512 || result.Mode == "off" {
 			return remotePolicy{}, errors.New("invalid investigation policy")
 		}
+		signatures := make(map[string]bool, len(h.Signatures))
 		for _, sig := range h.Signatures {
 			if !fingerprintPattern.MatchString(sig.ID) || len(sig.Literal) == 0 || len(sig.Literal) > 256 ||
-				(sig.Field != "route" && sig.Field != "parameter_name" && sig.Field != "user_agent") {
+				signatures[sig.ID] || (sig.Field != "route" && sig.Field != "parameter_name" && sig.Field != "user_agent") {
 				return remotePolicy{}, errors.New("invalid learned indicator")
 			}
+			signatures[sig.ID] = true
 		}
+		if len(h.Conditions) > len(h.Signatures) {
+			return remotePolicy{}, errors.New("too many learned conditions")
+		}
+		for id := range h.Conditions {
+			if !signatures[id] {
+				return remotePolicy{}, errors.New("invalid learned condition")
+			}
+		}
+		slices.SortFunc(h.Signatures, func(a, b hunterSignature) int { return strings.Compare(a.ID, b.ID) })
 		result.Hunter = h
 	}
 	if policy.WAFMode == "" {
