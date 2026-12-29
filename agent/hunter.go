@@ -51,6 +51,8 @@ type hunterVisitor struct {
 type hunterState struct {
 	mu         sync.Mutex
 	saveMu     sync.Mutex
+	digestMu   sync.Mutex
+	siteRoots  map[string]string
 	rows       [8192]hunterObservation
 	next       int
 	baseline   map[hunterWebKey]time.Time
@@ -105,6 +107,9 @@ func (h *hunterState) webCheck(ip netip.Addr, target, method, host, ua string, n
 	route, params := hunterURI(target)
 	row := hunterObservation{hunterItem{"type": "web", "method": method, "site": host, "route": route,
 		"params": params, "user_agent": ua}, ip, now}
+	if exactConfigRead(method, target) {
+		row.item["_file_exact"] = true
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.pendingWeb == nil {
@@ -279,6 +284,9 @@ func (h *hunterState) add(item hunterItem, ip netip.Addr, now time.Time) {
 				strings.Join(old.item["params"].([]string), "\x00") == strings.Join(item["params"].([]string), "\x00") {
 				count, _ := old.item["count"].(int)
 				item["count"] = min(max(1, count)+1, 1000000)
+				if old.item["_file_exact"] != true {
+					delete(item, "_file_exact")
+				}
 				h.rows[pos] = hunterObservation{}
 				break
 			}
@@ -316,8 +324,12 @@ func (h *hunterState) log(kind logKind, line string, p profile) {
 		}
 		route, params := hunterURI(m[4])
 		known, _ := inspectWAF(m[4], []string{ua}, "")
-		h.add(hunterItem{"type": "web", "site": site, "method": m[3], "route": route, "status": status,
-			"params": params, "user_agent": ua, "_known": known != ""}, ip, now)
+		item := hunterItem{"type": "web", "site": site, "method": m[3], "route": route, "status": status,
+			"params": params, "user_agent": ua, "_known": known != ""}
+		if exactConfigRead(m[3], m[4]) {
+			item["_file_exact"] = true
+		}
+		h.add(item, ip, now)
 	case authLog:
 		m := hunterLogin.FindStringSubmatch(line)
 		if m == nil {
@@ -451,6 +463,8 @@ func hunterGroupKey(row hunterObservation) string {
 }
 
 func (h *hunterState) investigation(p profile, now time.Time) []byte {
+	h.digestMu.Lock()
+	defer h.digestMu.Unlock()
 	h.flushWeb(now)
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -466,6 +480,8 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 	actors := make(map[string]hunterItem)
 	items := make([]hunterItem, 0, config.MaxItems)
 	groups := make(map[string]hunterItem)
+	exact := make(map[int]bool)
+	groupIndex := make(map[string]int)
 	type visitorSite struct {
 		ip   netip.Addr
 		site string
@@ -588,6 +604,10 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 				group["history_days"] = int(max(0, now.Sub(row.at)/(24*time.Hour)))
 			}
 			groups[key] = group
+			groupIndex[key] = len(items)
+			if row.item["_file_exact"] == true {
+				exact[len(items)] = true
+			}
 			items = append(items, group)
 			itemKeys = append(itemKeys, key)
 		}
@@ -613,6 +633,9 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 			}
 		}
 		if kind == "web" {
+			if row.item["_file_exact"] != true {
+				delete(exact, groupIndex[key])
+			}
 			count, _ := row.item["count"].(int)
 			group["count"] = group["count"].(int) + max(count, 1)
 			site, _ := row.item["site"].(string)
@@ -626,6 +649,15 @@ func (h *hunterState) investigation(p profile, now time.Time) []byte {
 	digest := hunterItem{"server_role": p.role, "window_seconds": config.DigestSeconds, "items": items, "actors": actors}
 	if config.LearningSeconds > 0 {
 		digest["learning"] = h.ready.IsZero() || now.Sub(h.ready) < time.Duration(config.LearningSeconds)*time.Second
+	}
+	if len(h.siteRoots) != 0 && len(exact) != 0 {
+		enrollment := h.enrollment
+		h.mu.Unlock()
+		items = boundedFileChecks(items, exact, h.siteRoots)
+		h.mu.Lock()
+		if h.enrollment != enrollment {
+			return nil
+		}
 	}
 	for len(items) > 0 {
 		used := make(map[string]hunterItem)

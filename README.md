@@ -8,6 +8,29 @@ The open-source Linux agent and Node.js middleware for [IronLine](https://ironli
 
 The hosted control plane is not part of this repository.
 
+### Optional configuration-file checks and critical directories (0.6.2)
+
+Set `IRONLINE_SITE_ROOTS=www.example.com=/var/www/example,shop.example.com=/srv/www/shop` in `/etc/ironline/config` for up to 64 exact hostnames and dedicated, non-symlink document roots. Broad scan roots, wildcards and IPs are not mappings. Supported exact GET/HEAD configuration-file requests can report a metadata-only present/absent/unknown result and timestamp; root paths and file contents stay on the host. Presence does not establish public access.
+
+The root-run Linux agent watches `/etc`, `/usr`, `/var`, `/home`, `/boot`, `/opt`, and `/srv` by default when protection is active. It sees only the service sandbox's directory view; that view can mask host paths such as `/home`. Set `IRONLINE_CRITICAL_WATCH=off` to opt out. Fleet can show missing, deleted, moved, replaced, restored, or watch-lost reports. The original directory identity is retained across restarts; a replacement does not count as recovery. The watcher does not identify an actor or destination, move files, or change firewall settings.
+
+If `/var` moves and the state directory becomes unavailable, the running agent can still report from memory and retry saving state. A restart before storage returns can lose changes not yet saved.
+
+For SFTP, use a dedicated non-root account with site-only writes under a root-owned chroot parent. If a move happens, stop transfers and preserve logs and snapshots. Use provider rescue access to verify mounts, paths and ownership against a known backup before restoring; do not automatically move directories back based on an alert.
+
+Optional OpenSSH policy to review on a disposable host before adapting it:
+
+```sshconfig
+Match Group ironline-sftp
+    ChrootDirectory /srv/sftp/%u
+    ForceCommand internal-sftp -d /site
+    DisableForwarding yes
+    PermitTTY no
+    PermitUserRC no
+```
+
+Reserve `ironline-sftp` for dedicated non-root transfer accounts, not administrators. Make `/srv/sftp/<user>` and all its parents root-owned and not writable by other users or groups. Grant the transfer user write access only to `/site` within its chroot. Confirm SFTP uploads work, shell and forwarding are denied, and system paths and sibling sites are unreachable in the isolated rehearsal. This is a configuration example, not a live change or protection against moves inside `/site`.
+
 ## Install
 
 Create an account in the [IronLine console](https://ironline.omegaconceptsdesign.com/app) and enroll a server to get its token.

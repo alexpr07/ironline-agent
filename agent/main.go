@@ -26,7 +26,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.1"
+const agentVersion = "0.6.2"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -44,6 +44,8 @@ type config struct {
 	wafListen                 string
 	wafGroup                  string
 	scanPaths, integrityPaths []string
+	siteRoots                 map[string]string
+	criticalWatch             bool
 }
 
 func loadConfig() (config, error) {
@@ -87,6 +89,11 @@ func loadConfig() (config, error) {
 	if err != nil {
 		return config{}, err
 	}
+	cfg.siteRoots, err = siteRoots(os.Getenv("IRONLINE_SITE_ROOTS"))
+	if err != nil {
+		return config{}, err
+	}
+	cfg.criticalWatch = os.Getenv("IRONLINE_CRITICAL_WATCH") != "off"
 	cfg.wafListen = os.Getenv("IRONLINE_WAF_LISTEN")
 	if cfg.wafListen == "" {
 		cfg.wafListen = "/run/ironline/waf.sock"
@@ -168,12 +175,13 @@ func run(ctx context.Context, cfg config) error {
 	files := make(chan fileFinding, 16)
 	postures := make(chan securityPosture, 1)
 	access := &wafLog{}
-	hunter := &hunterState{}
+	hunter := &hunterState{siteRoots: cfg.siteRoots}
 	hunterPath := filepath.Join(filepath.Dir(quarantineDir), "hunter.json")
 	hunter.load(hunterPath, time.Now())
 	enrollment := fmt.Sprintf("%x", sha256.Sum256([]byte(api.base+"\x00"+api.token+"\x00"+api.host)))
 	hunter.bindEnrollment(enrollment)
 	integrity := loadIntegrity(filepath.Join(agentState, "integrity.json"), enrollment, cfg.integrityPaths)
+	critical := startCriticalWatch(ctx, cfg.criticalWatch, enrollment, guard.current)
 	panel := detectPanel(func(path string) bool { info, err := os.Stat(path); return err == nil && info.Mode().IsRegular() })
 	if len(cfg.integrityPaths) > 0 {
 		go func() {
@@ -224,10 +232,16 @@ func run(ctx context.Context, cfg config) error {
 				}
 			case data := <-reports:
 				p := guard.current()
+				var criticalCount int
 				if data.Mode != "off" {
 					data.WAFStatus = access.late(wafPending, time.Now())
+					if p.mode != "off" {
+						data.Integrity = critical.pending()
+						criticalCount = len(data.Integrity)
+					}
 					if len(cfg.integrityPaths) > 0 {
-						data.Integrity = integrity.pending()
+						files := integrity.pending()
+						data.Integrity = append(data.Integrity, files[:min(len(files), 8-criticalCount)]...)
 					}
 					if p.hunter != nil {
 						data.HunterFeedback = hunter.pendingFeedback()
@@ -264,7 +278,10 @@ func run(ctx context.Context, cfg config) error {
 						log.Printf("sample upload failed: %v", err)
 					}
 				} else {
-					if err := integrity.acknowledge(data.Integrity); err != nil {
+					if err := critical.acknowledge(data.Integrity[:criticalCount]); err != nil {
+						log.Print("could not persist critical directory acknowledgement")
+					}
+					if err := integrity.acknowledge(data.Integrity[criticalCount:]); err != nil {
 						log.Print("could not persist integrity acknowledgement")
 					}
 					hunter.acknowledge(data.HunterFeedback)

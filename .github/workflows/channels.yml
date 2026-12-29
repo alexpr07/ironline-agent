@@ -68,6 +68,18 @@ jobs:
         run: |
           go test -tags ironline_update_ci -c -o "$RUNNER_TEMP/ironline-update-ci.test" .
           sudo env IRONLINE_TEST_SYSTEMD=1 "$RUNNER_TEMP/ironline-update-ci.test" -test.run '^TestSignedUpdateSystemdCI$' -test.v
+      - name: Rehearse isolated Linux firewall modes and directory observations
+        run: |
+          if ! command -v nft >/dev/null || ! command -v ip >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y nftables iproute2
+          fi
+          command -v nft
+          command -v ip
+          command -v unshare
+          command -v nsenter
+          sudo env IRONLINE_TEST_NATIVE_NFT=1 "$RUNNER_TEMP/ironline-update-ci.test" -test.run '^(TestNativeNFTRuleset|TestIsolatedFirewallModes)$' -test.v
+          "$RUNNER_TEMP/ironline-update-ci.test" -test.run '^(TestCriticalDirector|TestConfigFileMetadata)' -test.v
 
   publisher-tests:
     if: github.ref == 'refs/heads/beta' || github.ref == 'refs/heads/main'
