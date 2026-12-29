@@ -19,7 +19,7 @@ import (
 )
 
 const releaseOrigin = "https://ironline.omegaconceptsdesign.com"
-const feedOrigin = "https://raw.githubusercontent.com/alexpr07/ironline-agent/release-feed"
+const feedOrigin = "https://raw.githubusercontent.com/alexpr07/ironline-agent/"
 const installedAgent = "/usr/local/sbin/ironline-agent"
 const releaseKey = "/etc/ironline/release.pub"
 const binaryLimit = 32 << 20
@@ -33,6 +33,7 @@ type updateManifest struct {
 }
 
 var releaseVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+var releaseRevision = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 func newerVersion(candidate, installed string) bool {
 	if !releaseVersion.MatchString(candidate) || !releaseVersion.MatchString(installed) {
@@ -67,15 +68,16 @@ func verifyManifest(raw, signature []byte, key ed25519.PublicKey, channel, arch,
 }
 
 var errNotNewer = errors.New("release is not newer")
+var errRolledBack = errors.New("updated agent unhealthy; previous binary restored and restarted")
 var runUpdate = func(context.Context, config) error { return errors.New("signed updates require Linux") }
 
 type updater struct {
-	current, arch, binary string
-	key                   ed25519.PublicKey
-	get                   func(context.Context, string, io.Writer, int64) error
-	version               func(context.Context, string) (string, error)
-	restart               func(context.Context) error
-	healthy               func(context.Context, string, time.Time) error
+	current, target, arch, binary string
+	key                           ed25519.PublicKey
+	get                           func(context.Context, string, io.Writer, int64) error
+	version                       func(context.Context, string) (string, error)
+	restart                       func(context.Context) error
+	healthy                       func(context.Context, string, time.Time) error
 }
 
 func (u updater) install(ctx context.Context, channel string) error {
@@ -94,6 +96,9 @@ func (u updater) install(ctx context.Context, channel string) error {
 		return err
 	}
 	verified, err := verifyManifest([]byte(manifest.String()), []byte(signature.String()), u.key, channel, u.arch, u.current, time.Now())
+	if (err == nil || errors.Is(err, errNotNewer)) && u.target != "" && u.target != verified.Version {
+		return errors.New("signed release does not match the authorized version")
+	}
 	if errors.Is(err, errNotNewer) {
 		return nil
 	}
@@ -155,11 +160,14 @@ func (u updater) install(ctx context.Context, channel string) error {
 	if restore := u.restart(rollback); restore != nil {
 		return fmt.Errorf("previous binary restored but restart failed: %w", restore)
 	}
-	return fmt.Errorf("updated agent unhealthy; previous binary restored and restarted: %w", err)
+	return fmt.Errorf("%w: %v", errRolledBack, err)
 }
 
-func fetchRelease(ctx context.Context, path string, destination io.Writer, max int64) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedOrigin+path, nil)
+func fetchRelease(ctx context.Context, revision, path string, destination io.Writer, max int64) error {
+	if !releaseRevision.MatchString(revision) {
+		return errors.New("invalid pinned release revision")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedOrigin+revision+path, nil)
 	if err != nil {
 		return err
 	}
@@ -175,6 +183,73 @@ func fetchRelease(ctx context.Context, path string, destination io.Writer, max i
 	n, err := io.Copy(destination, io.LimitReader(res.Body, max+1))
 	if err == nil && n > max {
 		return errors.New("release download exceeded its limit")
+	}
+	return err
+}
+
+func updaterClient(cfg config) *client {
+	return &client{base: cfg.origin.String(), token: cfg.token, host: cfg.host, updater: true,
+		http: &http.Client{Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+}
+
+func (c *client) updateOptOut(ctx context.Context) error {
+	if c.base != releaseOrigin {
+		return errors.New("update opt-out requires the official IronLine origin")
+	}
+	res, err := c.request(ctx, http.MethodPost, "/api/agent/update-opt-out", nil)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("update opt-out returned HTTP %d", res.StatusCode)
+	}
+	return nil
+}
+
+func (c *client) reportUpdate(ctx context.Context, version, target, status string) {
+	data, _ := json.Marshal(struct {
+		Version string `json:"version"`
+		Target  string `json:"target,omitempty"`
+		Status  string `json:"status"`
+	}{version, target, status})
+	report, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if res, err := c.request(report, http.MethodPost, "/api/agent/update-status", data); err == nil {
+		res.Body.Close()
+	}
+}
+
+func runPinnedUpdate(ctx context.Context, api *client, policy remotePolicy, current string, install func() error) error {
+	if policy.UpdateChannel == "" || policy.UpdateChannel == "manual" {
+		// An unauthenticated or unentitled response is not proof the updater was disabled.
+		if policy.UpdateStatus != "" {
+			status := "held"
+			if policy.UpdateStatus == "manual" || policy.UpdateStatus == "off" {
+				status = "disabled"
+			}
+			api.reportUpdate(ctx, current, "", status)
+		}
+		return nil
+	}
+	target := policy.UpdateVersion
+	if (policy.UpdateChannel != "stable" && policy.UpdateChannel != "beta") || !releaseRevision.MatchString(policy.UpdateRevision) ||
+		!releaseVersion.MatchString(target) || target != current && !newerVersion(target, current) {
+		return errors.New("invalid pinned update policy")
+	}
+	if target != current {
+		api.reportUpdate(ctx, current, target, "checking")
+	}
+	err := install()
+	switch {
+	case errors.Is(err, errRolledBack):
+		api.reportUpdate(ctx, current, target, "rolled_back")
+	case err != nil:
+		api.reportUpdate(ctx, current, target, "failed")
+	case current == target:
+		api.reportUpdate(ctx, current, target, "current")
+	default:
+		api.reportUpdate(ctx, target, target, "updated")
 	}
 	return err
 }

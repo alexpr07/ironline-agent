@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -77,39 +76,43 @@ func init() {
 		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 			return errors.New("another IronLine update is running")
 		}
-		api := &client{base: releaseOrigin, token: cfg.token, host: cfg.host,
-			http: &http.Client{Timeout: 7 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+		api := updaterClient(cfg)
 		policy, err := api.policy(ctx)
-		if err != nil || policy.UpdateChannel == "" || policy.UpdateChannel == "manual" {
-			return err
-		}
-		keyPath := releaseKey
-		switch policy.UpdateChannel {
-		case "beta":
-			keyPath = "/etc/ironline/release-beta.pub"
-		case "stable":
-		default:
-			return errors.New("unsupported release channel")
-		}
-		raw, err := trustedFile(keyPath, 128, 0600, 0644)
 		if err != nil {
 			return err
 		}
-		key, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(raw)))
-		if err != nil || len(key) != ed25519.PublicKeySize {
-			return errors.New("invalid Ed25519 release public key")
-		}
-		u := updater{current: agentVersion, arch: runtime.GOARCH, binary: installedAgent, key: key, get: fetchRelease,
-			version: func(ctx context.Context, path string) (string, error) {
-				probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				value, err := exec.CommandContext(probe, path, "--version").Output()
-				return strings.TrimPrefix(strings.TrimSpace(string(value)), "IronLine agent "), err
-			},
-			restart: restartAgentUnit("ironline.service"),
-			healthy: updatedAgentHealthy(agentState, "ironline.service"),
-		}
-		return u.install(ctx, policy.UpdateChannel)
+		return runPinnedUpdate(ctx, api, policy, agentVersion, func() error {
+			keyPath := releaseKey
+			switch policy.UpdateChannel {
+			case "beta":
+				keyPath = "/etc/ironline/release-beta.pub"
+			case "stable":
+			default:
+				return errors.New("unsupported release channel")
+			}
+			raw, err := trustedFile(keyPath, 128, 0600, 0644)
+			if err != nil {
+				return err
+			}
+			key, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(string(raw)))
+			if err != nil || len(key) != ed25519.PublicKeySize {
+				return errors.New("invalid Ed25519 release public key")
+			}
+			u := updater{current: agentVersion, target: policy.UpdateVersion, arch: runtime.GOARCH, binary: installedAgent, key: key,
+				get: func(ctx context.Context, path string, dst io.Writer, limit int64) error {
+					return fetchRelease(ctx, policy.UpdateRevision, path, dst, limit)
+				},
+				version: func(ctx context.Context, path string) (string, error) {
+					probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					value, err := exec.CommandContext(probe, path, "--version").Output()
+					return strings.TrimPrefix(strings.TrimSpace(string(value)), "IronLine agent "), err
+				},
+				restart: restartAgentUnit("ironline.service"),
+				healthy: updatedAgentHealthy(agentState, "ironline.service"),
+			}
+			return u.install(ctx, policy.UpdateChannel)
+		})
 	}
 }
 

@@ -20,6 +20,7 @@ var fingerprintPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 type client struct {
 	base, token, host string
 	http              *http.Client
+	updater           bool
 }
 
 type indicator struct {
@@ -40,6 +41,10 @@ func (c *client) request(ctx context.Context, method, path string, body []byte, 
 	req.Header.Set("X-IronLine-WAF-Challenge", "1")
 	if path == "/api/agent/policy" {
 		req.Header.Set("X-IronLine-Shared-Threats", "1")
+		if c.updater {
+			req.Header.Set("X-IronLine-Updater", "1")
+			req.Header.Set("X-IronLine-Version", agentVersion)
+		}
 	}
 	req.Header.Set("X-IronLine-Hunter", "1")
 	if len(delivery) != 0 {
@@ -98,22 +103,25 @@ type networkRule struct {
 }
 
 type remotePolicy struct {
-	Authorized    bool
-	UpdateChannel string
-	Hunter        *hunterPolicy
-	Mode          string
-	Role          string
-	Decoys        bool
-	WAFMode       string
-	Malware       string
-	WAFExclusions []string
-	Indicators    []indicator
-	Rules         []networkRule
-	SharedSubnets []netip.Prefix
-	MalwareHashes map[string]struct{}
-	MalwareSafe   map[string]struct{}
-	HunterBlocked []string
-	HunterOnly    []string
+	Authorized     bool
+	UpdateChannel  string
+	UpdateVersion  string
+	UpdateRevision string
+	UpdateStatus   string
+	Hunter         *hunterPolicy
+	Mode           string
+	Role           string
+	Decoys         bool
+	WAFMode        string
+	Malware        string
+	WAFExclusions  []string
+	Indicators     []indicator
+	Rules          []networkRule
+	SharedSubnets  []netip.Prefix
+	MalwareHashes  map[string]struct{}
+	MalwareSafe    map[string]struct{}
+	HunterBlocked  []string
+	HunterOnly     []string
 }
 
 func (c *client) policy(ctx context.Context) (remotePolicy, error) {
@@ -134,17 +142,20 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		return remotePolicy{}, errors.New("invalid policy size")
 	}
 	var policy struct {
-		Hunter        *hunterPolicy `json:"hunter"`
-		Entitled      *bool         `json:"entitled"`
-		UpdateChannel string        `json:"update_channel"`
-		Mode          string        `json:"desired_mode"`
-		Role          string        `json:"role"`
-		Decoys        bool          `json:"decoy_ports"`
-		WAFMode       string        `json:"waf_mode"`
-		Malware       string        `json:"malware_scan"`
-		WAFExclusions []string      `json:"waf_exclusions"`
-		Indicators    []indicator   `json:"indicators"`
-		SharedSubnets []struct {
+		Hunter         *hunterPolicy `json:"hunter"`
+		Entitled       *bool         `json:"entitled"`
+		UpdateChannel  string        `json:"update_channel"`
+		UpdateVersion  string        `json:"update_version"`
+		UpdateRevision string        `json:"update_revision"`
+		UpdateStatus   string        `json:"update_status"`
+		Mode           string        `json:"desired_mode"`
+		Role           string        `json:"role"`
+		Decoys         bool          `json:"decoy_ports"`
+		WAFMode        string        `json:"waf_mode"`
+		Malware        string        `json:"malware_scan"`
+		WAFExclusions  []string      `json:"waf_exclusions"`
+		Indicators     []indicator   `json:"indicators"`
+		SharedSubnets  []struct {
 			CIDR      string `json:"cidr"`
 			Direction string `json:"direction"`
 			TTL       int    `json:"ttl"`
@@ -173,9 +184,9 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		return remotePolicy{}, errors.New("invalid server role")
 	}
 	result := remotePolicy{Mode: policy.Mode, Role: policy.Role, Decoys: policy.Decoys && policy.Mode != "off", Indicators: policy.Indicators,
-		Authorized: *policy.Entitled, UpdateChannel: policy.UpdateChannel}
-	if !result.Authorized {
-		result.UpdateChannel = ""
+		Authorized: *policy.Entitled, UpdateStatus: policy.UpdateStatus}
+	if result.Authorized && result.Mode != "off" {
+		result.UpdateChannel, result.UpdateVersion, result.UpdateRevision = policy.UpdateChannel, policy.UpdateVersion, policy.UpdateRevision
 	}
 	if len(policy.MalwareSafe) > 100 || len(policy.HunterBlocked) > 200 || len(policy.HunterOnly) > 200 {
 		return remotePolicy{}, errors.New("invalid exception or investigation block set")

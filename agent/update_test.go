@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -69,7 +71,7 @@ func TestVerifyUpdateManifest(t *testing.T) {
 }
 
 func TestSignedUpdateInstallAndRollback(t *testing.T) {
-	for _, scenario := range []string{"manual", "hash mismatch", "wrong executable version", "restart fails", "policy sync fails", "success"} {
+	for _, scenario := range []string{"manual", "wrong signed target", "hash mismatch", "wrong executable version", "restart fails", "policy sync fails", "success"} {
 		t.Run(scenario, func(t *testing.T) {
 			original, release := []byte("current executable"), []byte("candidate executable")
 			binary := filepath.Join(t.TempDir(), "ironline-agent")
@@ -130,6 +132,10 @@ func TestSignedUpdateInstallAndRollback(t *testing.T) {
 					return nil
 				},
 			}
+			up.target = manifest.Version
+			if scenario == "wrong signed target" {
+				up.target = "0.6.2"
+			}
 			channel := "stable"
 			if scenario == "manual" {
 				channel = "manual"
@@ -138,13 +144,16 @@ func TestSignedUpdateInstallAndRollback(t *testing.T) {
 			actual, _ := os.ReadFile(binary)
 			downloads := []string{"manifest.json", "manifest.sig", "ironline-agent-0.6.1"}
 			want := map[string][]string{
-				"manual": nil, "hash mismatch": downloads, "wrong executable version": append(append([]string{}, downloads...), "version"),
+				"manual": nil, "wrong signed target": downloads[:2], "hash mismatch": downloads, "wrong executable version": append(append([]string{}, downloads...), "version"),
 				"restart fails":     append(append([]string{}, downloads...), "version", "restart", "restart"),
 				"policy sync fails": append(append([]string{}, downloads...), "version", "restart", "health", "restart"),
 				"success":           append(append([]string{}, downloads...), "version", "restart", "health"),
 			}[scenario]
 			if !reflect.DeepEqual(calls, want) {
 				t.Fatalf("calls %v, want %v; error %v", calls, want, err)
+			}
+			if scenario == "wrong signed target" && (err == nil || !strings.Contains(err.Error(), "authorized version")) {
+				t.Fatalf("expected target rejection before any binary download or staging: %v", err)
 			}
 			if scenario == "success" {
 				backup, backupErr := os.ReadFile(binary + ".previous")
@@ -153,6 +162,79 @@ func TestSignedUpdateInstallAndRollback(t *testing.T) {
 				}
 			} else if !bytes.Equal(actual, original) || (scenario == "manual") != (err == nil) {
 				t.Fatalf("unexpected install for %s: %v, %q", scenario, err, actual)
+			}
+		})
+	}
+}
+
+func TestPinnedUpdatePolicyAndReports(t *testing.T) {
+	type status struct {
+		Version string `json:"version"`
+		Target  string `json:"target"`
+		Status  string `json:"status"`
+	}
+	const current, target = "0.6.1", "0.6.2"
+	for _, tc := range []struct {
+		name, channel, version, revision, held string
+		installErr                             error
+		reports                                []status
+		ran, fails                             bool
+	}{
+		{"updated", "stable", target, strings.Repeat("a", 40), "", nil,
+			[]status{{current, target, "checking"}, {target, target, "updated"}}, true, false},
+		{"current", "stable", current, strings.Repeat("a", 40), "", nil,
+			[]status{{current, current, "current"}}, true, false},
+		{"rollback", "beta", target, strings.Repeat("a", 40), "", errRolledBack,
+			[]status{{current, target, "checking"}, {current, target, "rolled_back"}}, true, true},
+		{"signature failure", "stable", target, strings.Repeat("a", 40), "", errors.New("signature verification failed"),
+			[]status{{current, target, "checking"}, {current, target, "failed"}}, true, true},
+		{"held", "manual", "", "", "staged", nil, []status{{current, "", "held"}}, false, false},
+		{"disabled", "manual", "", "", "off", nil, []status{{current, "", "disabled"}}, false, false},
+		{"mutable ref", "stable", target, "release-feed", "", nil, nil, false, true},
+		{"missing target", "stable", "", strings.Repeat("a", 40), "", nil, nil, false, true},
+		{"downgrade", "stable", "0.6.0", strings.Repeat("a", 40), "", nil, nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorded := make(chan status, 4)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/agent/policy" {
+					if r.Header.Get("X-IronLine-Updater") != "1" || r.Header.Get("X-IronLine-Version") != agentVersion {
+						t.Error("updater policy request must identify its capability and version")
+					}
+					json.NewEncoder(w).Encode(map[string]any{
+						"entitled": true, "desired_mode": "monitor", "indicators": []indicator{},
+						"update_channel": tc.channel, "update_version": tc.version, "update_revision": tc.revision, "update_status": tc.held,
+					})
+					return
+				}
+				if r.URL.Path != "/api/agent/update-status" || r.Method != http.MethodPost || r.Header.Get("X-IronLine-Updater") != "" {
+					t.Error("unexpected update status request")
+				}
+				var data status
+				if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
+					t.Error(err)
+				}
+				recorded <- data
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+			api := &client{base: srv.URL, http: srv.Client(), updater: true}
+			ctx := context.Background()
+			p, err := api.policy(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ran := false
+			err = runPinnedUpdate(ctx, api, p, current, func() error { ran = true; return tc.installErr })
+			if ran != tc.ran || (err != nil) != tc.fails {
+				t.Fatalf("unexpected update: ran=%v err=%v", ran, err)
+			}
+			var got []status
+			for len(recorded) > 0 {
+				got = append(got, <-recorded)
+			}
+			if !reflect.DeepEqual(got, tc.reports) {
+				t.Fatalf("reports %v want %v", got, tc.reports)
 			}
 		})
 	}

@@ -26,7 +26,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.0"
+const agentVersion = "0.6.1"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -602,6 +602,14 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		if err := runUpdate(ctx, cfg); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "--update-opt-out" {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if err := updaterClient(cfg).updateOptOut(ctx); err != nil {
 			log.Fatal(err)
 		}
 		return

@@ -52,7 +52,9 @@ Compare the result with the published [SHA256SUMS](https://ironline.omegaconcept
 
 ## Optional signed channels (0.6.0+)
 
-0.6.0 is the stable agent; 0.5.10 is a previous release. The hosted fresh installer and tag workflow are separate from the signed update feed. Publishing to the feed does not update the fresh installer. Manual remains the default.
+0.6.0 is the stable agent; 0.6.1 is pending Stable approval and 0.5.10 is a previous release. The official installer uses the latest approved Stable build after the Worker verifies both architectures. Fresh official installs set up the Stable public key and hourly checks with up to 20 minutes of jitter. Reinstalls preserve settings. Choose Manual with `curl -fsSL https://ironline.omegaconceptsdesign.com/install.sh | sudo bash -s -- --no-auto-update`.
+
+The Worker expands automatic Stable upgrades in 5%, 25%, then 100% waves (rounded up), with at least 24 hours between occupied waves and fresh health evidence. A reported rollback during staging pauses automatic upgrades. Agent 0.6.0 cannot report check results; manually install a newer verified build if it missed its automatic transition to 0.6.1.
 
 First install a trusted 0.6.0+ binary manually on a disposable Linux host. Use Stable unless you intend to test prereleases. Save the [Stable public key](https://ironline.omegaconceptsdesign.com/downloads/stable.pub) as `stable.pub`, or the [Beta public key](https://ironline.omegaconceptsdesign.com/downloads/beta.pub) as `beta.pub`. Run `base64 -d stable.pub | sha256sum` (or substitute `beta.pub`) to hash the raw 32-byte Ed25519 key. Compare with the fingerprint in an independently reviewed checkout of this repository; you can run the same command there on [`keys/stable.pub`](keys/stable.pub) or [`keys/beta.pub`](keys/beta.pub).
 
