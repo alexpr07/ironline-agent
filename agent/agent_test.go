@@ -126,7 +126,7 @@ func TestPolicyAndNFTTransactions(t *testing.T) {
 		{"9.9.9.9", "out", fingerprint, "account", 25},
 		{"8.8.4.4", "out", fingerprint, "account", 1},
 		{"4.4.4.4", "out", fingerprint, "account", 25},
-		{"2606:4700::1111", "out", fingerprint, "account", 25},
+		{"2001:4860:4860::8888", "out", fingerprint, "account", 25},
 	}
 	applied := filterPolicy(list, []netip.Prefix{netip.MustParsePrefix("9.9.9.0/24")},
 		[]netip.Addr{netip.MustParseAddr("4.4.4.4")}, 2100*time.Millisecond)
@@ -152,7 +152,7 @@ func TestPolicyAndNFTTransactions(t *testing.T) {
 		!strings.Contains(calls[1], "hook input") || !strings.Contains(calls[1], "hook output") ||
 		strings.Count(calls[2], "flush set inet ironline") != 4 ||
 		!strings.Contains(calls[2], "in4 { 8.8.8.8 timeout 22s }") ||
-		!strings.Contains(calls[2], "out6 { 2606:4700::1111 timeout 22s }") ||
+		!strings.Contains(calls[2], "out6 { 2001:4860:4860::8888 timeout 22s }") ||
 		calls[4] != "delete table inet ironline\n" {
 		t.Fatalf("wrong nft transactions: %q", calls)
 	}

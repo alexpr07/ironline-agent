@@ -263,7 +263,7 @@ func policyProfile(mode string, cfg config, policy remotePolicy, controls []neti
 		p.subnets = append(p.subnets, rule.Prefix)
 	}
 	for _, raw := range policy.HunterBlocked {
-		if ip, err := netip.ParseAddr(raw); err == nil && !p.allows(ip, "in") {
+		if ip, err := netip.ParseAddr(raw); err == nil && !cdnIP(ip) && !p.allows(ip, "in") {
 			p.hunterBlocked[ip] = true
 		}
 	}

@@ -60,7 +60,8 @@ const table = `table inet ironline {
 func subnetRules(policy remotePolicy, allow []netip.Prefix, controls []netip.Addr) []networkRule {
 	var rules []networkRule
 	for _, prefix := range policy.SharedSubnets {
-		if slices.ContainsFunc(allow, prefix.Overlaps) ||
+		if cdnIP(prefix.Addr()) ||
+			slices.ContainsFunc(allow, prefix.Overlaps) ||
 			slices.ContainsFunc(controls, func(ip netip.Addr) bool { return prefix.Contains(ip.Unmap()) }) ||
 			slices.ContainsFunc(policy.Rules, func(rule networkRule) bool {
 				return rule.Action == "allow" && prefix.Overlaps(rule.Prefix)
@@ -173,6 +174,9 @@ func (n nft) replace(ctx context.Context, indicators []block) error {
 }
 
 func addElement(row block) string {
+	if cdnIP(row.IP) {
+		return ""
+	}
 	family := 6
 	if row.IP.Is4() {
 		family = 4

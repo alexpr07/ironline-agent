@@ -29,12 +29,54 @@ local function number(ip)
     return a and ((a * 256 + b) * 256 + c) * 256 + d
 end
 
+-- Cloudflare edge IPv6 ranges as first-32-bit hex bounds (inclusive) of the expanded address.
+local cloudflare6 = {
+    { "2400cb00", "2400cb00" }, { "26064700", "26064700" }, { "2803f800", "2803f800" },
+    { "2405b500", "2405b500" }, { "24058100", "24058100" }, { "2a0698c0", "2a0698c7" },
+    { "2c0ff248", "2c0ff248" },
+}
+
+local function expand6(ip)
+    if not ip:find(":") then return nil end
+    ip = ip:lower():gsub("%%.*$", "")
+    if ip:find("[^0-9a-f:]") then return nil end
+    local words = {}
+    local head, tail = ip:match("^(.-)::(.*)$")
+    if head then
+        local left, right = {}, {}
+        for w in head:gmatch("[^:]+") do left[#left + 1] = w end
+        for w in tail:gmatch("[^:]+") do right[#right + 1] = w end
+        local missing = 8 - #left - #right
+        if missing < 1 then return nil end
+        for _, w in ipairs(left) do words[#words + 1] = w end
+        for _ = 1, missing do words[#words + 1] = "0" end
+        for _, w in ipairs(right) do words[#words + 1] = w end
+    else
+        for w in ip:gmatch("[^:]+") do words[#words + 1] = w end
+    end
+    if #words ~= 8 then return nil end
+    local out = {}
+    for i, w in ipairs(words) do
+        if #w > 4 or not w:match("^%x*$") or #w == 0 then return nil end
+        out[i] = string.format("%04x", tonumber(w, 16))
+    end
+    return table.concat(out)
+end
+
 local function from_cloudflare(ip)
     local peer = number(ip)
-    if not peer then return false end
-    for _, range in ipairs(cloudflare) do
-        local size = 2 ^ (32 - range[2])
-        if math.floor(peer / size) == math.floor(number(range[1]) / size) then return true end
+    if peer then
+        for _, range in ipairs(cloudflare) do
+            local size = 2 ^ (32 - range[2])
+            if math.floor(peer / size) == math.floor(number(range[1]) / size) then return true end
+        end
+        return false
+    end
+    local expanded = expand6(ip or "")
+    if not expanded then return false end
+    local high = expanded:sub(1, 8)
+    for _, range in ipairs(cloudflare6) do
+        if high >= range[1] and high <= range[2] then return true end
     end
     return false
 end
