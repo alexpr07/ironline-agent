@@ -79,7 +79,7 @@ jobs:
           command -v unshare
           command -v nsenter
           sudo env IRONLINE_TEST_NATIVE_NFT=1 "$RUNNER_TEMP/ironline-update-ci.test" -test.run '^(TestNativeNFTRuleset|TestIsolatedFirewallModes)$' -test.v
-          "$RUNNER_TEMP/ironline-update-ci.test" -test.run '^(TestCriticalDirector|TestConfigFileMetadata)' -test.v
+          "$RUNNER_TEMP/ironline-update-ci.test" -test.run '^(TestCriticalDirector|TestConfigFileMetadata|TestLocalMoveDestination|TestSystemIntegrity)' -test.v
 
   publisher-tests:
     if: github.ref == 'refs/heads/beta' || github.ref == 'refs/heads/main'

@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 const integrityEntries = 4096
@@ -25,6 +27,10 @@ const integrityPending = 2 * integrityEntries
 
 var integrityComponent = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,80}$`)
 var openIntegrityFile = func(root *os.Root, name string) (*os.File, error) { return root.Open(name) }
+
+var systemIntegrityRoots = []string{"/etc/passwd", "/etc/group", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d",
+	"/etc/crontab", "/etc/cron.d", "/etc/systemd/system"}
+var systemIntegrityLabels = [...]string{"accounts", "groups", "sshd", "sshd-dropins", "crontab", "cron-jobs", "systemd"}
 
 type integrityEvent struct {
 	ID     string `json:"id"`
@@ -39,11 +45,12 @@ type integrityDisk struct {
 }
 
 type integrityState struct {
-	mu      sync.Mutex
-	path    string
-	binding string
-	roots   []string
-	disk    integrityDisk
+	mu              sync.Mutex
+	path            string
+	binding         string
+	roots           []string
+	disk            integrityDisk
+	optionalParents bool
 }
 
 func integrityRoots(raw string) ([]string, error) {
@@ -96,20 +103,28 @@ func integrityLabel(index int, rel string) string {
 	return label + "/" + name
 }
 
-func integritySnapshot(ctx context.Context, roots []string) (map[string]string, error) {
+func integritySnapshot(ctx context.Context, roots []string, optionalParents bool) (map[string]string, error) {
 	files := make(map[string]string)
 	entries, bytes := 0, int64(0)
 	for i, path := range roots {
-		if err := snapshotRoot(ctx, i, path, files, &entries, &bytes); err != nil {
+		if err := snapshotRoot(ctx, i, path, optionalParents, files, &entries, &bytes); err != nil {
 			return nil, err
 		}
 	}
 	return files, ctx.Err()
 }
 
-func snapshotRoot(ctx context.Context, index int, path string, files map[string]string, entries *int, bytes *int64) error {
+func snapshotRoot(ctx context.Context, index int, path string, optionalParents bool, files map[string]string, entries *int, bytes *int64) error {
 	parent := filepath.Dir(path)
 	resolved, err := filepath.EvalSymlinks(parent)
+	if optionalParents && errors.Is(err, os.ErrNotExist) {
+		grand := filepath.Dir(parent)
+		if resolved, err := filepath.EvalSymlinks(grand); err == nil && resolved == grand {
+			if _, err := os.Lstat(parent); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+		}
+	}
 	if err != nil || resolved != parent {
 		return errors.New("integrity parent missing or traverses a symlink")
 	}
@@ -210,7 +225,7 @@ func (s *integrityState) scan(ctx context.Context) error {
 	if len(s.roots) == 0 {
 		return nil
 	}
-	files, err := integritySnapshot(ctx, s.roots)
+	files, err := integritySnapshot(ctx, s.roots, s.optionalParents)
 	if err != nil {
 		return err
 	}
@@ -251,9 +266,51 @@ func randBytes() []byte {
 }
 
 func (s *integrityState) pending() []integrityEvent {
+	if s == nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.disk.Pending[:min(8, len(s.disk.Pending))])
+}
+
+func batchIntegrity(critical []integrityEvent, system, custom *integrityState) ([]integrityEvent, int, int) {
+	batch := slices.Clone(critical[:min(len(critical), 8)])
+	systemCount := 0
+	for _, event := range system.pending() {
+		if len(batch) == 8 || systemCount == 4 {
+			break
+		}
+		root, _, ok := strings.Cut(event.Path, "/")
+		if !ok || len(root) != 6 || !strings.HasPrefix(root, "root-") || root[5] < '1' || root[5] > '7' {
+			break
+		}
+		event.Path = "system-config/" + systemIntegrityLabels[root[5]-'1']
+		batch = append(batch, event)
+		systemCount++
+	}
+	files := custom.pending()
+	return append(batch, files[:min(len(files), 8-len(batch))]...), min(len(critical), 8), systemCount
+}
+
+func (s *integrityState) watch(ctx context.Context, current func() profile) {
+	timer := time.NewTicker(time.Minute)
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		if current().mode != "off" {
+			job, cancel := context.WithTimeout(ctx, 20*time.Second)
+			err := s.scan(job)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Print("integrity scan incomplete; retaining previous snapshot")
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func (s *integrityState) acknowledge(batch []integrityEvent) error {

@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -20,13 +22,33 @@ type directoryStatus struct {
 	exists    bool
 }
 
-func startCriticalWatch(ctx context.Context, enabled bool, enrollment string, current func() profile) *criticalState {
+func startCriticalWatch(ctx context.Context, enabled, logDestination bool, enrollment string, current func() profile) *criticalState {
 	if !enabled || os.Geteuid() != 0 {
 		return nil
 	}
 	state := loadCritical(filepath.Join(agentState, "critical-directories.json"), enrollment)
+	if logDestination {
+		state.moveRoot = "/"
+	}
 	go state.watch(ctx, "/", func() bool { return current().mode != "off" }, time.Second)
 	return state
+}
+
+func (s *criticalState) moveDestination(name string, original directoryIdentity, pin int) string {
+	if s.moveRoot == "" {
+		return ""
+	}
+	dest, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(pin))
+	if err != nil || len(dest) > 512 || !filepath.IsAbs(dest) || filepath.Clean(dest) != dest ||
+		strings.HasSuffix(dest, " (deleted)") || dest == filepath.Join(s.moveRoot, name) {
+		return ""
+	}
+	var info syscall.Stat_t
+	if err := syscall.Lstat(dest, &info); err != nil || info.Mode&syscall.S_IFMT != syscall.S_IFDIR ||
+		(directoryIdentity{uint64(info.Dev), info.Ino}) != original {
+		return ""
+	}
+	return dest
 }
 
 func readDirectory(root int, name string) (directoryStatus, int) {
@@ -118,7 +140,13 @@ func (s *criticalState) reconcile(root int, hints map[string]string, watchLost, 
 		return errors.New("critical directory reports awaiting delivery")
 	}
 	for _, event := range next.Pending[len(s.disk.Pending):] {
-		log.Printf("critical directory /%s: %s", event.Path[len("system/"):], event.Change)
+		name := strings.TrimPrefix(event.Path, "system/")
+		log.Printf("critical directory /%s: %s", name, event.Change)
+		if pin, ok := pins[name]; ok && event.Change == "moved" {
+			if dest := s.moveDestination(name, next.Directories[name].Original, pin); dest != "" {
+				log.Printf("critical directory /%s now visible at %q", name, dest)
+			}
+		}
 	}
 	s.disk = next
 	return s.persistLocked()

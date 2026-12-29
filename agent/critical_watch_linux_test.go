@@ -1,16 +1,77 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestLocalMoveDestinationIsOptionalAndRequiresOriginalDirectory(t *testing.T) {
+	root := t.TempDir()
+	original, dest := filepath.Join(root, "etc"), filepath.Join(root, "relocated")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir(original, 0700))
+	fd, err := syscall.Open(root, directoryFD, 0)
+	must(err)
+	defer syscall.Close(fd)
+	state := loadCritical(filepath.Join(t.TempDir(), "critical.json"), "fixture")
+	pins := make(map[string]int)
+	defer func() {
+		for _, pin := range pins {
+			syscall.Close(pin)
+		}
+	}()
+	must(state.reconcile(fd, nil, false, true, pins))
+	id, pin := state.disk.Directories["etc"].Original, pins["etc"]
+	state.moveRoot = root
+	if state.moveDestination("etc", id, pin) != "" {
+		t.Fatal("original path is not a destination")
+	}
+	must(os.Rename(original, dest))
+	state.moveRoot = ""
+	if state.moveDestination("etc", id, pin) != "" {
+		t.Fatal("destination disclosed with opt-in disabled")
+	}
+	state.moveRoot = root
+	if got := state.moveDestination("etc", id, pin); got != dest {
+		t.Fatalf("expected verified destination, got %q", got)
+	}
+	if state.moveDestination("etc", directoryIdentity{id.Dev, id.Ino + 1}, pin) != "" ||
+		state.moveDestination("etc", id, -1) != "" {
+		t.Fatal("destination accepted without matching inode or valid pin")
+	}
+	var output bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(writer)
+	must(state.reconcile(fd, map[string]string{"etc": "moved"}, false, true, pins))
+	must(state.reconcile(fd, nil, false, true, pins))
+	if strings.Count(output.String(), "now visible at") != 1 || !strings.Contains(output.String(), "now visible at \""+dest+"\"") {
+		t.Fatalf("unexpected diagnostic output: %s", &output)
+	}
+	if pending := state.pending(); len(pending) != 1 || pending[0].Path != "system/etc" || pending[0].Change != "moved" {
+		t.Fatalf("unexpected telemetry: %+v", pending)
+	}
+	must(os.Remove(dest))
+	must(os.Mkdir(dest, 0700))
+	if state.moveDestination("etc", id, pin) != "" {
+		t.Fatal("deleted pinned directory accepted after replacement")
+	}
+}
 
 func TestCriticalDirectoriesPersistOriginalAndQueue(t *testing.T) {
 	root, path := t.TempDir(), filepath.Join(t.TempDir(), "critical.json")

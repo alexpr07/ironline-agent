@@ -16,6 +16,10 @@ The root-run Linux agent watches `/etc`, `/usr`, `/var`, `/home`, `/boot`, `/opt
 
 If `/var` moves and the state directory becomes unavailable, the running agent can still report from memory and retry saving state. A restart before storage returns can lose changes not yet saved.
 
+**0.6.3 Beta:** `IRONLINE_SYSTEM_WATCH=on` opts into a separate local integrity baseline for `/etc/passwd`, `/etc/group`, `/etc/ssh/sshd_config`, `/etc/ssh/sshd_config.d`, `/etc/crontab`, `/etc/cron.d`, and `/etc/systemd/system`. The agent scans regular files while active and skips symlinks, including systemd links. It does not watch home directories or SSH key files as part of this baseline. Telemetry sends fixed categories such as `system-config/sshd-dropins` and a change type, not file names, contents, or hashes. These reports identify changes, not actors.
+
+**0.6.3 Beta:** `IRONLINE_LOCAL_MOVE_DESTINATION=on` allows the Linux agent to log where an original critical directory is now visible if it can verify the same filesystem identity. The path stays in local agent logs, is not sent to Fleet or webhooks, and may be unavailable. It does not identify who moved the directory.
+
 For SFTP, use a dedicated non-root account with site-only writes under a root-owned chroot parent. If a move happens, stop transfers and preserve logs and snapshots. Use provider rescue access to verify mounts, paths and ownership against a known backup before restoring; do not automatically move directories back based on an alert.
 
 Optional OpenSSH policy to review on a disposable host before adapting it:

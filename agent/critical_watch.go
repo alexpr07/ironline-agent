@@ -28,10 +28,11 @@ type criticalDisk struct {
 }
 
 type criticalState struct {
-	mu    sync.Mutex
-	path  string
-	disk  criticalDisk
-	dirty bool
+	mu       sync.Mutex
+	path     string
+	disk     criticalDisk
+	dirty    bool
+	moveRoot string
 }
 
 func loadCritical(path, enrollment string) *criticalState {

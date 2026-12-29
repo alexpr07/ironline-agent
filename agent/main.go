@@ -26,7 +26,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.2"
+const agentVersion = "0.6.3"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -37,15 +37,16 @@ func hostIdentity(raw, token string) (string, error) {
 }
 
 type config struct {
-	origin                    *url.URL
-	token, host               string
-	enforce                   bool
-	allow                     []netip.Prefix
-	wafListen                 string
-	wafGroup                  string
-	scanPaths, integrityPaths []string
-	siteRoots                 map[string]string
-	criticalWatch             bool
+	origin                     *url.URL
+	token, host                string
+	enforce                    bool
+	allow                      []netip.Prefix
+	wafListen                  string
+	wafGroup                   string
+	scanPaths, integrityPaths  []string
+	siteRoots                  map[string]string
+	criticalWatch, systemWatch bool
+	localMoveDestination       bool
 }
 
 func loadConfig() (config, error) {
@@ -94,6 +95,8 @@ func loadConfig() (config, error) {
 		return config{}, err
 	}
 	cfg.criticalWatch = os.Getenv("IRONLINE_CRITICAL_WATCH") != "off"
+	cfg.systemWatch = os.Getenv("IRONLINE_SYSTEM_WATCH") == "on"
+	cfg.localMoveDestination = os.Getenv("IRONLINE_LOCAL_MOVE_DESTINATION") == "on"
 	cfg.wafListen = os.Getenv("IRONLINE_WAF_LISTEN")
 	if cfg.wafListen == "" {
 		cfg.wafListen = "/run/ironline/waf.sock"
@@ -181,28 +184,17 @@ func run(ctx context.Context, cfg config) error {
 	enrollment := fmt.Sprintf("%x", sha256.Sum256([]byte(api.base+"\x00"+api.token+"\x00"+api.host)))
 	hunter.bindEnrollment(enrollment)
 	integrity := loadIntegrity(filepath.Join(agentState, "integrity.json"), enrollment, cfg.integrityPaths)
-	critical := startCriticalWatch(ctx, cfg.criticalWatch, enrollment, guard.current)
+	var system *integrityState
+	if cfg.systemWatch {
+		system = loadIntegrity(filepath.Join(agentState, "system-integrity.json"), enrollment, systemIntegrityRoots)
+		system.optionalParents = true
+	}
+	critical := startCriticalWatch(ctx, cfg.criticalWatch, cfg.localMoveDestination, enrollment, guard.current)
 	panel := detectPanel(func(path string) bool { info, err := os.Stat(path); return err == nil && info.Mode().IsRegular() })
-	if len(cfg.integrityPaths) > 0 {
-		go func() {
-			timer := time.NewTicker(time.Minute)
-			defer timer.Stop()
-			for {
-				if guard.current().mode != "off" {
-					job, cancel := context.WithTimeout(ctx, 20*time.Second)
-					err := integrity.scan(job)
-					cancel()
-					if err != nil && ctx.Err() == nil {
-						log.Print("integrity scan incomplete; retaining previous snapshot")
-					}
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-timer.C:
-				}
-			}
-		}()
+	for _, state := range []*integrityState{integrity, system} {
+		if state != nil && len(state.roots) > 0 {
+			go state.watch(ctx, guard.current)
+		}
 	}
 	hunterDone := make(chan struct{})
 	go func() {
@@ -232,16 +224,11 @@ func run(ctx context.Context, cfg config) error {
 				}
 			case data := <-reports:
 				p := guard.current()
-				var criticalCount int
+				var criticalCount, systemCount int
 				if data.Mode != "off" {
 					data.WAFStatus = access.late(wafPending, time.Now())
 					if p.mode != "off" {
-						data.Integrity = critical.pending()
-						criticalCount = len(data.Integrity)
-					}
-					if len(cfg.integrityPaths) > 0 {
-						files := integrity.pending()
-						data.Integrity = append(data.Integrity, files[:min(len(files), 8-criticalCount)]...)
+						data.Integrity, criticalCount, systemCount = batchIntegrity(critical.pending(), system, integrity)
 					}
 					if p.hunter != nil {
 						data.HunterFeedback = hunter.pendingFeedback()
@@ -281,7 +268,10 @@ func run(ctx context.Context, cfg config) error {
 					if err := critical.acknowledge(data.Integrity[:criticalCount]); err != nil {
 						log.Print("could not persist critical directory acknowledgement")
 					}
-					if err := integrity.acknowledge(data.Integrity[criticalCount:]); err != nil {
+					if err := system.acknowledge(data.Integrity[criticalCount : criticalCount+systemCount]); err != nil {
+						log.Print("could not persist system integrity acknowledgement")
+					}
+					if err := integrity.acknowledge(data.Integrity[criticalCount+systemCount:]); err != nil {
 						log.Print("could not persist integrity acknowledgement")
 					}
 					hunter.acknowledge(data.HunterFeedback)
