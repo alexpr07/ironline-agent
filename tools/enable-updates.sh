@@ -17,6 +17,32 @@ version=$(/usr/local/sbin/ironline-agent --version)
   [[ "${BASH_REMATCH[1]}" != 0 || "${BASH_REMATCH[2]}" -ge 6 ]] ||
   { echo 'Install IronLine agent 0.6.0 or later manually first.' >&2; exit 1; }
 systemctl cat ironline.service >/dev/null
+for dir in / /usr /usr/local /usr/local/sbin /etc /etc/systemd /etc/systemd/system; do
+  [[ -d "$dir" && ! -L "$dir" ]] && read -r owner mode < <(stat -c '%u %a' "$dir") &&
+    [[ "$owner" == 0 ]] && (( (8#$mode & 022) == 0 )) ||
+    { echo 'Updater installation requires trusted root-owned directories.' >&2; exit 1; }
+done
+for target in /usr/local/sbin/ironline-update-check /etc/systemd/system/ironline-update.{service,timer}; do
+  [[ ! -L "$target" && ( ! -e "$target" || -f "$target" ) ]] ||
+    { echo 'Unexpected updater installation target.' >&2; exit 1; }
+done
+(
+  stage=$(mktemp -d /usr/local/sbin/.ironline-update-check.XXXXXXXX)
+  trap 'rm -f -- "$stage/source" "$stage/check"; rmdir -- "$stage"' EXIT
+  cat > "$stage/source" <<'SHIM'
+#!/usr/bin/env bash
+set -eu
+for pause in 0 5 15; do
+  if ((pause)); then sleep "$pause"; fi
+  if message=$(/usr/local/sbin/ironline-agent --update 2>&1); then exit 0; else status=$?; fi
+  printf '%s\n' "$message" >&2
+  [[ $message =~ ^[0-9]{4}/[0-9]{2}/[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ could\ not\ reach\ the\ control\ plane$ ]] || exit "$status"
+done
+exit "$status"
+SHIM
+  install -o root -g root -m 0755 -- "$stage/source" "$stage/check"
+  mv -fT -- "$stage/check" /usr/local/sbin/ironline-update-check
+)
 cat > /etc/systemd/system/ironline-update.service <<'UNIT'
 [Unit]
 Description=IronLine signed agent update
@@ -29,8 +55,8 @@ ConditionPathExists=|/etc/ironline/release-beta.pub
 Type=oneshot
 EnvironmentFile=/etc/ironline/config
 LoadCredential=agent-token:/etc/ironline/token
-ExecStart=/usr/local/sbin/ironline-agent --update
-TimeoutStartSec=4min
+ExecStart=/usr/local/sbin/ironline-update-check
+TimeoutStartSec=5min
 NoNewPrivileges=true
 CapabilityBoundingSet=
 ProtectSystem=strict
