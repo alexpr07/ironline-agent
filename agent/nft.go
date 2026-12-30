@@ -73,9 +73,49 @@ func subnetRules(policy remotePolicy, allow []netip.Prefix, controls []netip.Add
 	return rules
 }
 
-func ruleset(enforce bool, allow []netip.Prefix, custom ...networkRule) string {
+func inventorySet(name string, ranges []portRange) string {
+	def := fmt.Sprintf("  set %s { type inet_service; flags interval; auto-merge; ", name)
+	if len(ranges) > 0 {
+		def += fmt.Sprintf("elements = { %s }; ", inventoryElements(ranges))
+	}
+	return def + "}\n"
+}
+
+// inventoryChain renders the inventory chain, its sets and the jump into it.
+// Loopback is exempt inside the chain so the jump position in the caller does not matter.
+// The chain logs non-inventory new connections at a rate limit in every mode (monitor: would-drop
+// visibility); the drop verdict requires both the agent and the inventory in enforce mode.
+func inventoryChain(inv *inventoryPolicy, enforce bool, allowin4, allowin6 bool) (sets, jump, chain string) {
+	if inv == nil {
+		return "", "", ""
+	}
+	sets = inventorySet("inv_tcp", inv.TCP) + inventorySet("inv_udp", inv.UDP)
+	var body strings.Builder
+	body.WriteString("    iifname \"lo\" return\n")
+	if inv.BypassAllow && enforce {
+		// The allow sets only exist when matching entries render — referencing a missing set fails the load.
+		if allowin4 {
+			body.WriteString("    ip saddr @allow4 return\n")
+		}
+		if allowin6 {
+			body.WriteString("    ip6 saddr @allow6 return\n")
+		}
+	}
+	body.WriteString("    tcp dport @inv_tcp return\n    udp dport @inv_udp return\n")
+	body.WriteString("    limit rate 60/minute burst 10 packets log prefix \"ironline:v1:invdrop \"\n")
+	// Lockout guard: an empty TCP inventory never drops — a worker mistake must not take ssh down.
+	if enforce && inv.Mode == "enforce" && len(inv.TCP) > 0 {
+		body.WriteString("    drop\n")
+	}
+	chain = fmt.Sprintf("  chain inventory_in {\n%s  }\n", body.String())
+	jump = "    ct state new meta l4proto { tcp, udp } jump inventory_in\n"
+	return sets, jump, chain
+}
+
+func ruleset(enforce bool, allow []netip.Prefix, inv *inventoryPolicy, custom ...networkRule) string {
 	if !enforce {
-		return fmt.Sprintf(table, "", "", "", "", "")
+		sets, jump, chain := inventoryChain(inv, false, false, false)
+		return fmt.Sprintf(table, sets+chain, jump, "", "", "")
 	}
 	var extra, inbound, outbound strings.Builder
 	inbound.WriteString("    meta l4proto tcp ct state invalid drop\n    iifname \"lo\" return\n")
@@ -124,7 +164,17 @@ func ruleset(enforce bool, allow []netip.Prefix, custom ...networkRule) string {
   }`)
 	inbound.WriteString("    ip saddr @in4 drop\n    ip6 saddr @in6 drop\n")
 	outbound.WriteString("    ip daddr @out4 drop\n    ip6 daddr @out6 drop\n")
-	return fmt.Sprintf(table, extra.String(), inbound.String(),
+	allowin := func(family4 bool) bool {
+		return slices.ContainsFunc(entries, func(item networkRule) bool {
+			return item.Action == "allow" && (item.Direction == "both" || item.Direction == "in") &&
+				item.Prefix.Addr().Is4() == family4
+		})
+	}
+	invSets, invJump, invChain := inventoryChain(inv, true, allowin(true), allowin(false))
+	// The jump goes first: inventory governs allowlisted peers by default (bypass is explicit opt-in
+	// inside the chain). Forwarded/DNAT traffic in the published chain is out of scope.
+	inboundFinal := invJump + inbound.String()
+	return fmt.Sprintf(table, invSets+invChain+extra.String(), inboundFinal,
 		"    ct state new tcp dport { 22, 80, 443 } tcp flags & (syn | ack) == syn jump inbound_meter\n", outbound.String(), inbound.String())
 }
 
@@ -142,12 +192,12 @@ func (n nft) exists(ctx context.Context) (bool, error) {
 	return false, err
 }
 
-func (n nft) setup(ctx context.Context, cfg config, custom ...networkRule) error {
+func (n nft) setup(ctx context.Context, cfg config, inv *inventoryPolicy, custom ...networkRule) error {
 	exists, err := n.exists(ctx)
 	if err != nil {
 		return err
 	}
-	script := ruleset(cfg.enforce, cfg.allow, custom...)
+	script := ruleset(cfg.enforce, cfg.allow, inv, custom...)
 	if exists {
 		script = "delete table inet ironline\n" + script
 	}

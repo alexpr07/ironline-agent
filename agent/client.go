@@ -128,6 +128,7 @@ type remotePolicy struct {
 	MalwareSafe    map[string]struct{}
 	HunterBlocked  []string
 	HunterOnly     []string
+	Inventory      *inventoryPolicy
 }
 
 func (c *client) policy(ctx context.Context) (remotePolicy, error) {
@@ -148,19 +149,25 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		return remotePolicy{}, errors.New("invalid policy size")
 	}
 	var policy struct {
-		Hunter         *hunterPolicy `json:"hunter"`
-		Entitled       *bool         `json:"entitled"`
-		UpdateChannel  string        `json:"update_channel"`
-		UpdateVersion  string        `json:"update_version"`
-		UpdateRevision string        `json:"update_revision"`
-		UpdateStatus   string        `json:"update_status"`
-		Mode           string        `json:"desired_mode"`
-		Role           string        `json:"role"`
-		Decoys         bool          `json:"decoy_ports"`
-		WAFMode        string        `json:"waf_mode"`
-		Malware        string        `json:"malware_scan"`
-		WAFExclusions  []string      `json:"waf_exclusions"`
-		Indicators     []indicator   `json:"indicators"`
+		Hunter    *hunterPolicy `json:"hunter"`
+		Inventory *struct {
+			Mode        string            `json:"mode"`
+			BypassAllow bool              `json:"bypass_allow"`
+			TCP         []json.RawMessage `json:"tcp"`
+			UDP         []json.RawMessage `json:"udp"`
+		} `json:"inventory"`
+		Entitled       *bool       `json:"entitled"`
+		UpdateChannel  string      `json:"update_channel"`
+		UpdateVersion  string      `json:"update_version"`
+		UpdateRevision string      `json:"update_revision"`
+		UpdateStatus   string      `json:"update_status"`
+		Mode           string      `json:"desired_mode"`
+		Role           string      `json:"role"`
+		Decoys         bool        `json:"decoy_ports"`
+		WAFMode        string      `json:"waf_mode"`
+		Malware        string      `json:"malware_scan"`
+		WAFExclusions  []string    `json:"waf_exclusions"`
+		Indicators     []indicator `json:"indicators"`
 		SharedSubnets  []struct {
 			CIDR      string `json:"cidr"`
 			Direction string `json:"direction"`
@@ -198,6 +205,17 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		Authorized: *policy.Entitled, UpdateStatus: policy.UpdateStatus, PollAfter: pollAfter}
 	if result.Authorized && result.Mode != "off" {
 		result.UpdateChannel, result.UpdateVersion, result.UpdateRevision = policy.UpdateChannel, policy.UpdateVersion, policy.UpdateRevision
+	}
+	if inv := policy.Inventory; inv != nil && result.Mode != "off" {
+		if (inv.Mode != "monitor" && inv.Mode != "enforce") || len(inv.TCP) > 512 || len(inv.UDP) > 512 {
+			return remotePolicy{}, errors.New("invalid inventory policy")
+		}
+		tcp, errTCP := parsePortRanges(inv.TCP)
+		udp, errUDP := parsePortRanges(inv.UDP)
+		if errTCP != nil || errUDP != nil {
+			return remotePolicy{}, errors.New("invalid inventory ports")
+		}
+		result.Inventory = &inventoryPolicy{Mode: inv.Mode, BypassAllow: inv.BypassAllow, TCP: tcp, UDP: udp}
 	}
 	if len(policy.MalwareSafe) > 100 || len(policy.HunterBlocked) > 200 || len(policy.HunterOnly) > 200 {
 		return remotePolicy{}, errors.New("invalid exception or investigation block set")

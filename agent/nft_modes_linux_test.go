@@ -210,7 +210,7 @@ func TestIsolatedFirewallModes(t *testing.T) {
 		}
 	}
 	for _, enforce := range []bool{false, true, false} {
-		if err := fw.setup(ctx, config{enforce: enforce, allow: []netip.Prefix{allowed}}, deny); err != nil {
+		if err := fw.setup(ctx, config{enforce: enforce, allow: []netip.Prefix{allowed}}, nil, deny); err != nil {
 			t.Fatal(err)
 		}
 		probe("192.0.2.3", true)

@@ -68,7 +68,7 @@ func TestInboundKernelGuards(t *testing.T) {
 		script = text
 		return nil
 	}}
-	if err := fw.setup(context.Background(), config{enforce: true, allow: allow}); err != nil {
+	if err := fw.setup(context.Background(), config{enforce: true, allow: allow}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
@@ -97,7 +97,7 @@ func TestInboundKernelGuards(t *testing.T) {
 	if logging < 0 || logging >= jump {
 		t.Error("inbound telemetry must be sampled before local rate drops")
 	}
-	monitor := ruleset(false, allow)
+	monitor := ruleset(false, allow, nil)
 	if strings.Contains(monitor, " drop") || strings.Contains(monitor, "inbound_meter") {
 		t.Error("monitor mode enabled kernel drops")
 	}
@@ -111,7 +111,7 @@ func TestNativeNFTRuleset(t *testing.T) {
 		cmd := exec.Command("unshare", "-n", "nft", "--check", "-f", "-")
 		cmd.Stdin = strings.NewReader(ruleset(enforce, []netip.Prefix{
 			netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("2001:db8::/32"),
-		}))
+		}, nil))
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("native rule check (enforce=%t): %v: %s", enforce, err, output)
 		}
@@ -139,7 +139,7 @@ func TestPolicyAndNFTTransactions(t *testing.T) {
 		return nil
 	}}
 	ctx := context.Background()
-	if err := fw.setup(ctx, config{}); err != nil {
+	if err := fw.setup(ctx, config{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := fw.replace(ctx, applied); err != nil {
@@ -166,7 +166,7 @@ func TestSharedSubnetRules(t *testing.T) {
 	}
 	local := []netip.Prefix{netip.MustParsePrefix("9.9.9.23/32")}
 	rules := subnetRules(policy, local, []netip.Addr{netip.MustParseAddr("4.2.2.15")})
-	script := ruleset(true, local, rules...)
+	script := ruleset(true, local, nil, rules...)
 	if len(rules) != 1 || !strings.Contains(script, "set deny4 { type ipv4_addr; flags interval; auto-merge; elements = { 8.8.8.0/24 }; }") ||
 		!strings.Contains(script, "ip saddr @deny4 drop") || strings.Contains(script, "ip daddr @deny4 drop") {
 		t.Fatalf("unexpected shared subnet rules: %+v\n%s", rules, script)
@@ -177,7 +177,7 @@ func TestPublishedPortsRuleset(t *testing.T) {
 	allow := []netip.Prefix{netip.MustParsePrefix("8.8.8.8/32")}
 	custom := []networkRule{{netip.MustParsePrefix("9.9.9.0/24"), "deny", "in"}}
 	for _, enforce := range []bool{false, true} {
-		script := ruleset(enforce, allow, custom...)
+		script := ruleset(enforce, allow, nil, custom...)
 		before, published, ok := strings.Cut(script, "chain published {")
 		if !ok || !strings.Contains(before, "ct direction original ct status dnat jump published") ||
 			!strings.Contains(published, `log prefix "ironline:v1:in "`) || strings.Contains(published, "daddr") {
@@ -221,6 +221,10 @@ func TestAgentHTTP(t *testing.T) {
 			switch <-state {
 			case "valid":
 				fmt.Fprintf(w, `{"entitled":true,"desired_mode":"enforce","indicators":[{"ip":"8.8.8.8","direction":"in","source":"account","fingerprint":"%s","ttl":22}],"custom_rules":[{"kind":"ip","action":"deny","direction":"out","value":"203.0.113.0/24"}],"shared_subnets":[{"cidr":"8.8.8.0/24","direction":"in","ttl":1209600}],"malware_hashes":["%s"]}`, strings.Repeat("a", 64), strings.Repeat("b", 64))
+			case "inventory":
+				fmt.Fprint(w, `{"entitled":true,"desired_mode":"enforce","indicators":[],"inventory":{"mode":"enforce","bypass_allow":true,"tcp":[22,443,[40000,40100]],"udp":[53]}}`)
+			case "invalid-inventory":
+				fmt.Fprint(w, `{"entitled":true,"desired_mode":"enforce","indicators":[],"inventory":{"mode":"enforce","tcp":[0],"udp":[]}}`)
 			case "invalid-subnet":
 				fmt.Fprint(w, `{"entitled":true,"desired_mode":"enforce","indicators":[],"shared_subnets":[{"cidr":"8.8.8.1/24","direction":"in","ttl":60}]}`)
 			case "invalid-hash":
@@ -247,9 +251,19 @@ func TestAgentHTTP(t *testing.T) {
 		len(policy.SharedSubnets) != 1 || len(policyProfile(policy.Mode, config{}, policy, nil, time.Now()).malwareHashes) != 1 {
 		t.Fatalf("valid policy rejected: %v %v", policy, err)
 	}
+	state <- "inventory"
+	if policy, err := api.policy(ctx); err != nil || policy.Inventory == nil || policy.Inventory.Mode != "enforce" ||
+		!policy.Inventory.BypassAllow || len(policy.Inventory.TCP) != 3 || policy.Inventory.TCP[2] != (portRange{40000, 40100}) ||
+		len(policy.Inventory.UDP) != 1 {
+		t.Fatalf("inventory policy rejected: %+v %v", policy.Inventory, err)
+	}
 	state <- "invalid"
 	if _, err := api.policy(ctx); err == nil {
 		t.Fatal("malformed policy accepted")
+	}
+	state <- "invalid-inventory"
+	if _, err := api.policy(ctx); err == nil {
+		t.Fatal("malformed inventory accepted")
 	}
 	for _, invalid := range []string{"invalid-subnet", "invalid-hash"} {
 		state <- invalid

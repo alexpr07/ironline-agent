@@ -27,7 +27,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.8"
+const agentVersion = "0.6.9"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -455,10 +455,11 @@ func run(ctx context.Context, cfg config) error {
 }
 
 type firewallState struct {
-	mode    string
-	rules   []networkRule
-	rebuild bool
-	local   map[bucketKey]localBlock
+	mode      string
+	rules     []networkRule
+	rebuild   bool
+	local     map[bucketKey]localBlock
+	inventory string
 }
 
 func (s *firewallState) apply(ctx context.Context, firewall nft, cfg config, policy remotePolicy, controls []netip.Addr, elapsed time.Duration) error {
@@ -474,9 +475,14 @@ func (s *firewallState) apply(ctx context.Context, firewall nft, cfg config, pol
 				return err
 			}
 		}
-		s.mode, s.rules, s.rebuild, s.local = "off", nil, false, nil
+		s.mode, s.rules, s.rebuild, s.local, s.inventory = "off", nil, false, nil, ""
 		return nil
 	}
+	inventory := policy.Inventory
+	if inventory != nil && policy.Decoys {
+		inventory = withDecoys(inventory, decoyPorts)
+	}
+	invKey := inventoryKey(inventory)
 	var custom []networkRule
 	if policy.Mode == "enforce" {
 		custom = append(custom, policy.Rules...)
@@ -489,12 +495,12 @@ func (s *firewallState) apply(ctx context.Context, firewall nft, cfg config, pol
 			return strings.Compare(a.Action+a.Direction+a.Prefix.String(), b.Action+b.Direction+b.Prefix.String())
 		})
 	}
-	if s.mode != policy.Mode || s.rebuild || !slices.Equal(s.rules, custom) {
+	if s.mode != policy.Mode || s.rebuild || s.inventory != invKey || !slices.Equal(s.rules, custom) {
 		cfg.enforce = policy.Mode == "enforce"
-		if err := firewall.setup(ctx, cfg, custom...); err != nil {
+		if err := firewall.setup(ctx, cfg, inventory, custom...); err != nil {
 			return err
 		}
-		s.mode, s.rules, s.rebuild = policy.Mode, custom, false
+		s.mode, s.rules, s.rebuild, s.inventory = policy.Mode, custom, false, invKey
 	}
 	if policy.Mode == "enforce" {
 		rows := filterPolicy(policy.Indicators, cfg.allow, controls, elapsed)
