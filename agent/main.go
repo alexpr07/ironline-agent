@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,7 +27,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.6"
+const agentVersion = "0.6.7"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -40,6 +41,7 @@ type config struct {
 	origin                     *url.URL
 	token, host                string
 	enforce                    bool
+	bootClamp                  bool
 	allow                      []netip.Prefix
 	wafListen                  string
 	wafGroup                   string
@@ -122,10 +124,22 @@ func loadConfig() (config, error) {
 		}
 		cfg.allow = append(cfg.allow, prefix.Masked())
 	}
+	if os.Getenv("IRONLINE_BOOT_MODE") == "monitor" {
+		if raw, readErr := os.ReadFile("/proc/uptime"); readErr == nil {
+			if fields := strings.Fields(string(raw)); len(fields) != 0 {
+				if seconds, parseErr := strconv.ParseFloat(fields[0], 64); parseErr == nil && seconds < 600 {
+					cfg.bootClamp = true
+				}
+			}
+		}
+	}
 	return cfg, nil
 }
 
 func run(ctx context.Context, cfg config) error {
+	if cfg.bootClamp {
+		log.Print("enforce suspended after recent system boot (IRONLINE_BOOT_MODE=monitor); restart the service to engage enforcement")
+	}
 	health := &healthClock{started: time.Now().UnixNano()}
 	firewall := newNFT()
 	if err := firewall.cleanup(ctx); err != nil {
@@ -453,6 +467,9 @@ type firewallState struct {
 
 func (s *firewallState) apply(ctx context.Context, firewall nft, cfg config, policy remotePolicy, controls []netip.Addr, elapsed time.Duration) error {
 	if policy.Mode == "enforce" && len(cfg.allow) == 0 {
+		policy.Mode = "monitor"
+	}
+	if policy.Mode == "enforce" && cfg.bootClamp {
 		policy.Mode = "monitor"
 	}
 	if policy.Mode == "off" {

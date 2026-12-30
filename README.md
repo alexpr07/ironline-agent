@@ -20,7 +20,9 @@ If `/var` moves and the state directory becomes unavailable, the running agent c
 
 **0.6.3 Beta:** `IRONLINE_LOCAL_MOVE_DESTINATION=on` allows the Linux agent to log where an original critical directory is now visible if it can verify the same filesystem identity. The path stays in local agent logs, is not sent to Fleet or webhooks, and may be unavailable. It does not identify who moved the directory.
 
-**Unreleased 0.6.6:** The agent reports its configured local enforcement allowlist to the control plane (one-way, display-only) so the console can show each server's break-glass entries. Custom firewall rules can now be scoped per server or fleet-wide from the console.
+**Unreleased 0.6.7:** Optional boot safety hatch: with IRONLINE_BOOT_MODE=monitor in /etc/ironline/config, enforcement never engages straight out of a system boot â the agent runs in Monitor until the service is restarted on a running system (uptime over ten minutes). Self-update restarts are unaffected. This makes a server reboot a reliable escape hatch if enforcement ever goes wrong, at the cost of enforcement staying off after unattended reboots until manually re-engaged.
+
+**Beta 0.6.6:** The agent reports its configured local enforcement allowlist to the control plane (one-way, display-only) so the console can show each server's break-glass entries. Custom firewall rules can now be scoped per server or fleet-wide from the console.
 
 **Beta 0.6.5:** Verified Cloudflare edge ranges (IPv4 and IPv6) can never become network-enforcement targets: incident indicators, shared subnets, learned blocks and local fast escalation all skip them, since blocking an edge peer would cut legitimate CDN visitors without reaching the attacker behind the proxy. The Apache Lua hook now verifies IPv6 edge ranges too, and the nginx snippet documents optional real-ip recovery for CDN-proxied origins.
 

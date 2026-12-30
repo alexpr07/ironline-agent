@@ -293,6 +293,12 @@ func TestHostIdentityAndModeTransitions(t *testing.T) {
 	if err := state.apply(ctx, fw, config{}, desired, nil, 0); err != nil || state.mode != "monitor" {
 		t.Fatalf("enforced without a management allowlist: %v %v", state.mode, err)
 	}
+	state.mode = "off"
+	booted := config{allow: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")}, bootClamp: true}
+	if err := state.apply(ctx, fw, booted, desired, nil, 0); err != nil || state.mode != "monitor" {
+		t.Fatalf("enforced despite the boot clamp: %v %v", state.mode, err)
+	}
+	state.mode = "off"
 	cfg := config{allow: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")}}
 	controls := []netip.Addr{netip.MustParseAddr("2001:db8::123")}
 	if err := state.apply(ctx, fw, cfg, desired, controls, 0); err != nil || state.mode != "enforce" {
