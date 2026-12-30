@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -116,5 +117,59 @@ func TestListeningSnapshotAttributionAndBounds(t *testing.T) {
 	json.Unmarshal(offJSON, &offMap)
 	if _, exists := offMap["listeners"]; exists || !reflect.DeepEqual(sampleMap["listeners"], []any{}) {
 		t.Fatal("empty baseline must differ from omitted field")
+	}
+}
+
+func TestListenerTrackerFiltersTransients(t *testing.T) {
+	scan := func(ports ...uint16) []listeningPort {
+		out := make([]listeningPort, len(ports))
+		for i, port := range ports {
+			out[i] = listeningPort{Proto: "udp", Port: port}
+		}
+		return out
+	}
+	keys := func(ports []listeningPort) []uint16 {
+		out := make([]uint16, len(ports))
+		for i, port := range ports {
+			out[i] = port.Port
+		}
+		slices.Sort(out)
+		return out
+	}
+	var tracker listenerTracker
+	// First scan after startup reports everything: no transient history exists.
+	reported, confirmed := tracker.observe(scan(53, 34740))
+	if len(reported) != 2 || len(confirmed) != 0 {
+		t.Fatalf("first scan: reported %v confirmed %v", keys(reported), len(confirmed))
+	}
+	// A DNS-class transient from the first scan vanishes; a brand new socket is not yet reported.
+	reported, confirmed = tracker.observe(scan(53, 34741))
+	if got := keys(reported); !slices.Equal(got, []uint16{53}) || len(confirmed) != 0 {
+		t.Fatalf("second scan: reported %v confirmed %v", got, len(confirmed))
+	}
+	// The new socket persists: reported now, confirmed as a new listener.
+	reported, confirmed = tracker.observe(scan(53, 34741))
+	if got := keys(reported); !slices.Equal(got, []uint16{53, 34741}) {
+		t.Fatalf("third scan reported %v", got)
+	}
+	if got := keys(confirmed); !slices.Equal(got, []uint16{34741}) {
+		t.Fatalf("third scan confirmed %v", got)
+	}
+	// Steady state: no further confirmations, transients never appear.
+	reported, confirmed = tracker.observe(scan(53, 34741, 40000))
+	if got := keys(reported); !slices.Equal(got, []uint16{53, 34741}) || len(confirmed) != 0 {
+		t.Fatalf("fourth scan: reported %v confirmed %v", got, len(confirmed))
+	}
+	// A socket absent for one scan loses its persistence when it returns.
+	reported, _ = tracker.observe(scan(53))
+	reported, confirmed = tracker.observe(scan(53, 34741))
+	if got := keys(reported); !slices.Equal(got, []uint16{53}) || len(confirmed) != 0 {
+		t.Fatalf("returning socket: reported %v confirmed %v", got, len(confirmed))
+	}
+	// Reset starts over: everything is reported once again.
+	tracker.reset()
+	reported, confirmed = tracker.observe(scan(53, 34741))
+	if len(reported) != 2 || len(confirmed) != 0 {
+		t.Fatalf("after reset: reported %v confirmed %v", keys(reported), len(confirmed))
 	}
 }

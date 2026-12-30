@@ -156,3 +156,50 @@ func attributeListeners(root string, ports []listeningPort, inodes map[string]in
 		}
 	}
 }
+
+type listenerTracker struct {
+	prev    map[listenerKey]bool
+	pending map[listenerKey]bool
+	started bool
+}
+
+// observe classifies one scan. Only sockets present in two consecutive scans
+// are reported: a transient socket, such as an unconnected UDP client socket
+// caught mid-query, cannot receive traffic long enough to matter. Keys first
+// seen in the previous scan and still present are confirmed as new listeners.
+// The first scan after startup reports everything, since no history exists.
+func (t *listenerTracker) observe(scan []listeningPort) (reported []listeningPort, confirmed []listeningPort) {
+	current := make(map[listenerKey]bool, len(scan))
+	for _, port := range scan {
+		current[listenerKey{port.Proto, port.Port}] = true
+	}
+	if !t.started {
+		t.started = true
+		t.prev = current
+		t.pending = map[listenerKey]bool{}
+		return scan, nil
+	}
+	reported = make([]listeningPort, 0, len(scan))
+	for _, port := range scan {
+		key := listenerKey{port.Proto, port.Port}
+		if !t.prev[key] {
+			continue
+		}
+		reported = append(reported, port)
+		if t.pending[key] {
+			confirmed = append(confirmed, port)
+		}
+	}
+	pending := make(map[listenerKey]bool)
+	for key := range current {
+		if !t.prev[key] {
+			pending[key] = true
+		}
+	}
+	t.prev, t.pending = current, pending
+	return reported, confirmed
+}
+
+func (t *listenerTracker) reset() {
+	*t = listenerTracker{}
+}

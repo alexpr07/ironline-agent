@@ -27,7 +27,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.7"
+const agentVersion = "0.6.8"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -229,7 +229,7 @@ func run(ctx context.Context, cfg config) error {
 		var findings []fileFinding
 		var posture *securityPosture
 		wafPending := make(map[string]wafPendingEvent)
-		var listenerBaseline map[string]bool
+		var listenerTrack listenerTracker
 		for {
 			select {
 			case <-ctx.Done():
@@ -255,30 +255,26 @@ func run(ctx context.Context, cfg config) error {
 						data.HunterFeedback = hunter.pendingFeedback()
 					}
 					if listeners, truncated := snapshotListeners("/proc", os.Readlink); listeners != nil {
-						data.Listeners, data.ListenersTruncated = &listeners, truncated
+						reported, confirmed := listenerTrack.observe(listeners)
+						data.Listeners, data.ListenersTruncated = &reported, truncated
 						if p.hunter != nil && !truncated {
-							next := make(map[string]bool, len(listeners))
-							for _, port := range listeners {
-								key := fmt.Sprintf("%s/%d", port.Proto, port.Port)
-								next[key] = true
-								if listenerBaseline != nil && !listenerBaseline[key] {
-									process := hunterText(port.Comm, 64)
-									if process == "" {
-										process = "unknown"
-									}
-									hunter.add(hunterItem{"type": "listener", "protocol": port.Proto, "port": port.Port, "process": process}, netip.Addr{}, time.Now())
+							for _, port := range confirmed {
+								process := hunterText(port.Comm, 64)
+								if process == "" {
+									process = "unknown"
 								}
+								hunter.add(hunterItem{"type": "listener", "protocol": port.Proto, "port": port.Port, "process": process}, netip.Addr{}, time.Now())
 							}
-							listenerBaseline = next
 						}
 					}
+
 					data.Posture = posture
 					if malwareMode(guard.current()) != "off" {
 						data.Malware = findings[:min(len(findings), 6)]
 					}
 				} else {
 					clear(wafPending)
-					listenerBaseline = nil
+					listenerTrack.reset()
 				}
 				data.Health = &runtimeHealth{agentVersion, stamp(health.policy.Load()), stamp(health.scan.Load()), stamp(access.matched.Load()), panel}
 				if err := api.submit(ctx, data); err != nil {
