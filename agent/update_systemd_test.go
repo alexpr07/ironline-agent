@@ -27,7 +27,7 @@ func TestSignedUpdateSystemdCI(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Fatal("systemd fixture requires root on its disposable runner")
 	}
-	dir, err := os.MkdirTemp("/run", "ironline-update-ci-")
+	dir, err := os.MkdirTemp("/root", "ironline-update-ci-")
 	if err != nil {
 		t.Fatal(err)
 	}
