@@ -659,7 +659,6 @@ func auditSudoNopasswd(ctx context.Context, check advisorCheck) []auditResult {
 		}
 	}
 	subjects := []auditResult{}
-	emitted := map[string]bool{}
 	seen := 0
 	for _, file := range files {
 		data, err := os.ReadFile(file)
@@ -677,12 +676,7 @@ func auditSudoNopasswd(ctx context.Context, check advisorCheck) []auditResult {
 				if regexp.MustCompile(`NOPASSWD\s*:\s*ALL`).MatchString(line) {
 					scope = "ALL commands"
 				}
-				subject := subjectHash(file + line[:min(len(line), 60)])
-				if emitted[subject] {
-					continue
-				}
-				emitted[subject] = true
-				subjects = append(subjects, auditResult{CheckID: check.ID, Subject: subject, Outcome: "fail", Coverage: "complete",
+				subjects = append(subjects, auditResult{CheckID: check.ID, Subject: subjectHash(file + line[:min(len(line), 60)]), Outcome: "fail", Coverage: "complete",
 					Fact: map[string]any{"file": file, "scope": scope, "detail": factString(line, 120)}})
 			}
 		}
