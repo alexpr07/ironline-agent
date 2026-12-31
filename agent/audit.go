@@ -560,6 +560,11 @@ func watchAdvisor(ctx context.Context, path string, policySource func() *advisor
 			if policy == nil {
 				continue
 			}
+			// self-heal the catalog race: advisor enabled (or first catalog delivered) after the
+			// boot scan fired empty would otherwise wait a full day for the first scan.
+			if state.LastScan == 0 && len(policy.Checks) > 0 {
+				scan()
+			}
 			ranFix := false
 			pending := false
 			for _, fix := range policy.Fixes {

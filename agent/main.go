@@ -27,7 +27,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.7.1"
+const agentVersion = "0.7.2"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
