@@ -129,6 +129,7 @@ type remotePolicy struct {
 	HunterBlocked  []string
 	HunterOnly     []string
 	Inventory      *inventoryPolicy
+	Advisor        *advisorPolicy
 }
 
 func (c *client) policy(ctx context.Context) (remotePolicy, error) {
@@ -149,7 +150,8 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 		return remotePolicy{}, errors.New("invalid policy size")
 	}
 	var policy struct {
-		Hunter    *hunterPolicy `json:"hunter"`
+		Hunter    *hunterPolicy  `json:"hunter"`
+		Advisor   *advisorPolicy `json:"advisor"`
 		Inventory *struct {
 			Mode        string            `json:"mode"`
 			BypassAllow bool              `json:"bypass_allow"`
@@ -216,6 +218,19 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 			return remotePolicy{}, errors.New("invalid inventory ports")
 		}
 		result.Inventory = &inventoryPolicy{Mode: inv.Mode, BypassAllow: inv.BypassAllow, TCP: tcp, UDP: udp}
+	}
+	if adv := policy.Advisor; adv != nil && result.Mode != "off" {
+		if (adv.Mode != "report" && adv.Mode != "assist") || len(adv.Checks) > 100 || adv.GuideVersion < 1 {
+			return remotePolicy{}, errors.New("invalid advisor policy")
+		}
+		clean := make([]advisorCheck, 0, len(adv.Checks))
+		for _, check := range adv.Checks {
+			if !advisorCheckID.MatchString(check.ID) || !advisorPrimitive.MatchString(check.Primitive) || len(check.Params) > 12 {
+				return remotePolicy{}, errors.New("invalid advisor check")
+			}
+			clean = append(clean, check)
+		}
+		result.Advisor = &advisorPolicy{Mode: adv.Mode, GuideVersion: adv.GuideVersion, Checks: clean}
 	}
 	if len(policy.MalwareSafe) > 100 || len(policy.HunterBlocked) > 200 || len(policy.HunterOnly) > 200 {
 		return remotePolicy{}, errors.New("invalid exception or investigation block set")

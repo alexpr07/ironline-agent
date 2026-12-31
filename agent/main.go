@@ -27,7 +27,7 @@ import (
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 var machinePattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-const agentVersion = "0.6.9"
+const agentVersion = "0.7.0"
 
 func hostIdentity(raw, token string) (string, error) {
 	id := strings.TrimSpace(raw)
@@ -198,6 +198,7 @@ func run(ctx context.Context, cfg config) error {
 	guard := newGuard(cfg)
 	files := make(chan fileFinding, 16)
 	postures := make(chan securityPosture, 1)
+	auditReports := make(chan *auditReport, 1)
 	access := &wafLog{}
 	hunter := &hunterState{siteRoots: cfg.siteRoots}
 	hunterPath := filepath.Join(filepath.Dir(quarantineDir), "hunter.json")
@@ -225,9 +226,16 @@ func run(ctx context.Context, cfg config) error {
 	go watchHunterFiles(ctx, cfg.scanPaths, guard.current, hunter)
 	go watchMalware(ctx, cfg.scanPaths, guard.current, files, &health.scan)
 	go watchPosture(ctx, cfg.scanPaths, postures)
+	go watchAdvisor(ctx, filepath.Join(agentState, "advisor.json"),
+		func() *advisorPolicy { return guard.current().advisor },
+		func() []listeningPort { ports, _ := snapshotListeners("/proc", os.Readlink); return ports },
+		cfg.scanPaths,
+		agentVersion, auditReports)
 	go func() {
 		var findings []fileFinding
 		var posture *securityPosture
+		var pendingAudit *auditReport
+		var submittedAuditUUID string
 		wafPending := make(map[string]wafPendingEvent)
 		var listenerTrack listenerTracker
 		for {
@@ -236,6 +244,8 @@ func run(ctx context.Context, cfg config) error {
 				return
 			case snapshot := <-postures:
 				posture = &snapshot
+			case scanReport := <-auditReports:
+				pendingAudit = scanReport
 			case first := <-files:
 				match := slices.IndexFunc(findings, func(item fileFinding) bool { return item.Path == first.Path && item.Hash == first.Hash })
 				if match >= 0 {
@@ -268,6 +278,9 @@ func run(ctx context.Context, cfg config) error {
 						}
 					}
 
+					if pendingAudit != nil && pendingAudit.ScanUUID != submittedAuditUUID {
+						data.Audit = pendingAudit
+					}
 					data.Posture = posture
 					if malwareMode(guard.current()) != "off" {
 						data.Malware = findings[:min(len(findings), 6)]
@@ -282,6 +295,9 @@ func run(ctx context.Context, cfg config) error {
 						log.Printf("sample upload failed: %v", err)
 					}
 				} else {
+					if data.Audit != nil {
+						submittedAuditUUID = data.Audit.ScanUUID
+					}
 					if err := critical.acknowledge(data.Integrity[:criticalCount]); err != nil {
 						log.Print("could not persist critical directory acknowledgement")
 					}

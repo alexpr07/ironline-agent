@@ -116,6 +116,7 @@ type report struct {
 	Posture            *securityPosture `json:"posture,omitempty"`
 	Health             *runtimeHealth   `json:"health,omitempty"`
 	Integrity          []integrityEvent `json:"integrity,omitempty"`
+	Audit              *auditReport     `json:"audit,omitempty"`
 }
 
 func exampleReport() report {

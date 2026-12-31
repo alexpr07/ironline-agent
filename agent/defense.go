@@ -51,6 +51,7 @@ type profile struct {
 	malwareHashes map[string]struct{}
 	malwareSafe   map[string]struct{}
 	hunter        *hunterPolicy
+	advisor       *advisorPolicy
 	hunterEpoch   uint64
 	hunterBlocked map[netip.Addr]bool
 	subnets       []netip.Prefix
@@ -257,7 +258,7 @@ func hunterPolicyEpoch(a, b profile, now time.Time) uint64 {
 func policyProfile(mode string, cfg config, policy remotePolicy, controls []netip.Addr, until time.Time) profile {
 	p := profile{mode: mode, role: policy.Role, decoys: policy.Decoys && mode != "off", local: cfg.allow,
 		rules: policy.Rules, controls: controls, wafMode: policy.WAFMode, wafExclusions: policy.WAFExclusions, wafUntil: until,
-		malware: policy.Malware, malwareHashes: policy.MalwareHashes, malwareSafe: policy.MalwareSafe, hunter: policy.Hunter,
+		malware: policy.Malware, malwareHashes: policy.MalwareHashes, malwareSafe: policy.MalwareSafe, hunter: policy.Hunter, advisor: policy.Advisor,
 		hunterBlocked: make(map[netip.Addr]bool)}
 	for _, rule := range subnetRules(policy, cfg.allow, controls) {
 		p.subnets = append(p.subnets, rule.Prefix)
