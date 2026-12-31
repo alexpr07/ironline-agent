@@ -37,18 +37,6 @@ func TestParamHelpers(t *testing.T) {
 	}
 }
 
-func TestSubjectHashStable(t *testing.T) {
-	a := subjectHash("mysql")
-	if subjectHash("mysql") != a {
-		t.Fatal("subject hash must be deterministic")
-	}
-	if subjectHash("redis") == a {
-		t.Fatal("distinct inputs must not collide in this test set")
-	}
-	if len(a) != 18 {
-		t.Fatalf("hash length: %q", a)
-	}
-}
 
 func TestListenerExposure(t *testing.T) {
 	check := advisorCheck{ID: "exposed-database", Primitive: "listener_exposure",

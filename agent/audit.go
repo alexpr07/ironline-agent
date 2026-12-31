@@ -3,8 +3,6 @@ package main
 import (
 	"strconv"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -120,10 +118,6 @@ func factString(value string, max int) string {
 	return value
 }
 
-func subjectHash(value string) string {
-	sum := sha256.Sum256([]byte(value))
-	return "h:" + hex.EncodeToString(sum[:8])
-}
 
 func paramString(params map[string]any, key, fallback string) string {
 	if value, ok := params[key].(string); ok && value != "" {
@@ -613,7 +607,7 @@ func auditUID0(ctx context.Context, check advisorCheck) []auditResult {
 		if match == nil || match[3] != "0" || match[1] == "root" {
 			continue
 		}
-		results = append(results, auditResult{CheckID: check.ID, Subject: subjectHash(match[1]), Outcome: "fail", Coverage: "complete",
+		results = append(results, auditResult{CheckID: check.ID, Subject: factString(match[1], 40), Outcome: "fail", Coverage: "complete",
 			Fact: map[string]any{"account": factString(match[1], 40), "detail": "uid 0 account besides root"}})
 	}
 	if len(results) == 0 {
@@ -636,7 +630,7 @@ func auditEmptyPassword(ctx context.Context, check advisorCheck) []auditResult {
 			continue
 		}
 		if fields[1] == "" {
-			results = append(results, auditResult{CheckID: check.ID, Subject: subjectHash(fields[0]), Outcome: "fail", Coverage: "complete",
+			results = append(results, auditResult{CheckID: check.ID, Subject: factString(fields[0], 40), Outcome: "fail", Coverage: "complete",
 				Fact: map[string]any{"account": factString(fields[0], 40), "detail": "empty password field"}})
 		}
 	}
@@ -677,7 +671,13 @@ func auditSudoNopasswd(ctx context.Context, check advisorCheck) []auditResult {
 				if regexp.MustCompile(`NOPASSWD\s*:\s*ALL`).MatchString(line) {
 					scope = "ALL commands"
 				}
-				subject := subjectHash(file + line[:min(len(line), 60)])
+				// human-readable subject: the owner recognizes their own sudoers entry at a glance.
+				// Content-derived, so genuinely identical entries still dedupe to one finding.
+				base := file
+				if idx := strings.LastIndex(file, "/"); idx >= 0 {
+					base = file[idx+1:]
+				}
+				subject := factString(base+": "+line, 90)
 				if emitted[subject] {
 					continue
 				}
