@@ -472,6 +472,10 @@ func runAuditScan(ctx context.Context, policy *advisorPolicy, listeners []listen
 			results = auditDockerExposure(scanCtx, check, listeners)
 		case "php_eol":
 			results = auditPHP(scanCtx, check)
+		case "node_eol":
+			results = auditNodeEOL(scanCtx, check)
+		case "python_eol":
+			results = auditPythonEOL(scanCtx, check)
 		case "kernel_obsolete":
 			results = auditKernelObsolete(scanCtx, check)
 		case "uid0_accounts":
