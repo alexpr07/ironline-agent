@@ -228,9 +228,23 @@ func (c *client) policy(ctx context.Context) (remotePolicy, error) {
 			if !advisorCheckID.MatchString(check.ID) || !advisorPrimitive.MatchString(check.Primitive) || len(check.Params) > 12 {
 				return remotePolicy{}, errors.New("invalid advisor check")
 			}
+			if check.MachineFix != nil {
+				if len(check.MachineFix.Commands) == 0 || len(check.MachineFix.Commands) > 8 {
+					return remotePolicy{}, errors.New("invalid advisor machine fix")
+				}
+				validFix := true
+				for _, command := range check.MachineFix.Commands {
+					if len(command) == 0 || len(command) > 400 {
+						validFix = false
+					}
+				}
+				if !validFix {
+					return remotePolicy{}, errors.New("invalid advisor machine fix")
+				}
+			}
 			clean = append(clean, check)
 		}
-		result.Advisor = &advisorPolicy{Mode: adv.Mode, GuideVersion: adv.GuideVersion, Checks: clean}
+		result.Advisor = &advisorPolicy{Mode: adv.Mode, GuideVersion: adv.GuideVersion, Checks: clean, Fixes: adv.Fixes, Rescan: adv.Rescan}
 	}
 	if len(policy.MalwareSafe) > 100 || len(policy.HunterBlocked) > 200 || len(policy.HunterOnly) > 200 {
 		return remotePolicy{}, errors.New("invalid exception or investigation block set")

@@ -22,15 +22,29 @@ import (
 // findings — partial evidence is reported but never verifies anything.
 
 type advisorCheck struct {
-	ID        string         `json:"id"`
-	Primitive string         `json:"primitive"`
-	Params    map[string]any `json:"params"`
+	ID         string         `json:"id"`
+	Primitive  string         `json:"primitive"`
+	Params     map[string]any `json:"params"`
+	MachineFix *struct {
+		Commands []string `json:"commands"`
+		Timeout  int      `json:"timeout_seconds"`
+	} `json:"machine_fix"`
+}
+
+type advisorFix struct {
+	ID           string   `json:"id"`
+	CheckID      string   `json:"check_id"`
+	GuideVersion int      `json:"guide_version"`
+	Commands     []string `json:"commands"`
+	Timeout      int      `json:"timeout_seconds"`
 }
 
 type advisorPolicy struct {
 	Mode         string         `json:"mode"`
 	GuideVersion int            `json:"guide_version"`
 	Checks       []advisorCheck `json:"checks"`
+	Fixes        []advisorFix   `json:"fixes"`
+	Rescan       bool           `json:"rescan"`
 }
 
 type auditResult struct {
@@ -509,7 +523,7 @@ func readRandomUUID() string {
 }
 
 // watchAdvisor scans on boot and daily, persisting the pending report for telemetry upload.
-func watchAdvisor(ctx context.Context, path string, policySource func() *advisorPolicy, listeners func() []listeningPort, scanPaths []string, version string, reports chan<- *auditReport) {
+func watchAdvisor(ctx context.Context, path string, policySource func() *advisorPolicy, listeners func() []listeningPort, scanPaths []string, version string, reports chan<- *auditReport, fixResults chan<- fixResult) {
 	state := loadAdvisorState(path)
 	defer state.save(path)
 	initial := time.NewTimer(3 * time.Minute)
@@ -533,6 +547,12 @@ func watchAdvisor(ctx context.Context, path string, policySource func() *advisor
 		default:
 		}
 	}
+	// policy watch: fixes execute as soon as they appear; rescan flags trigger a scan.
+	// The worker consumes rescan requests only after a scan report actually arrives, so
+	// delivery here is at-least-once and acting on it is idempotent.
+	watch := time.NewTicker(90 * time.Second)
+	defer watch.Stop()
+	seenFixes := map[string]bool{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -541,6 +561,33 @@ func watchAdvisor(ctx context.Context, path string, policySource func() *advisor
 			scan()
 		case <-daily.C:
 			scan()
+		case <-watch.C:
+			policy := policySource()
+			if policy == nil {
+				continue
+			}
+			ranFix := false
+			pending := false
+			for _, fix := range policy.Fixes {
+				if !seenFixes[fix.ID] {
+					pending = true
+				}
+			}
+			if pending && len(seenFixes) <= 32 {
+				fixCtx, cancel := context.WithTimeout(ctx, 6*time.Minute)
+				for _, result := range executeFixes(fixCtx, policy) {
+					seenFixes[result.ID] = true
+					select {
+					case fixResults <- result:
+					default:
+					}
+					ranFix = true
+				}
+				cancel()
+			}
+			if policy.Rescan || ranFix {
+				scan()
+			}
 		}
 	}
 }
@@ -865,4 +912,105 @@ func stripComments(text string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// --- Fix execution ---
+// The worker delivers fix dispatches through policy. The agent's duty is verification, not
+// trust: a fix executes ONLY when its commands exactly match the CURRENT guide catalog's
+// machine_fix for that check. Anything else — drifted, injected, stale — is reported failed
+// without execution. Commands run as literal argv-free shell lines? No: executed via bash -c
+// since templates are complete shell lines, but they are byte-identical guide content, never
+// model output, never user input, and bounded by timeout and output caps.
+
+var advisorCommandShape = regexp.MustCompile(`^[ -~]{1,400}$`)
+
+func validFixCommands(commands []string) bool {
+	if len(commands) == 0 || len(commands) > 8 {
+		return false
+	}
+	for _, command := range commands {
+		if !advisorCommandShape.MatchString(command) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameCommands(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type fixResult struct {
+	ID     string `json:"id"`
+	Status string `json:"status"` // completed, failed
+	Output string `json:"output"`
+}
+
+// executeFixes runs due dispatches with strict template verification.
+func executeFixes(ctx context.Context, policy *advisorPolicy) []fixResult {
+	results := []fixResult{}
+	if policy == nil || len(policy.Fixes) == 0 {
+		return results
+	}
+	for _, fix := range policy.Fixes {
+		if len(results) >= 4 {
+			break
+		}
+		if len(fix.ID) == 0 || len(fix.ID) > 64 || !advisorCheckID.MatchString(fix.CheckID) || !validFixCommands(fix.Commands) {
+			results = append(results, fixResult{ID: factString(fix.ID, 64), Status: "failed", Output: "invalid dispatch shape"})
+			continue
+		}
+		timeout := fix.Timeout
+		if timeout < 10 || timeout > 300 {
+			timeout = 120
+		}
+		var template []string
+		known := false
+		for _, check := range policy.Checks {
+			if check.ID == fix.CheckID && check.MachineFix != nil {
+				template, known = check.MachineFix.Commands, true
+			}
+		}
+		if !known || !sameCommands(template, fix.Commands) {
+			results = append(results, fixResult{ID: fix.ID, Status: "failed",
+				Output: "dispatch does not match the current guide template — refusing to execute"})
+			continue
+		}
+		output := strings.Builder{}
+		failed := false
+		for _, command := range fix.Commands {
+			cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+			cmd := exec.CommandContext(cmdCtx, "bash", "-c", command)
+			var stdout, stderr strings.Builder
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			cancel()
+			if output.Len() < 1600 {
+				if err != nil {
+					output.WriteString("$ " + command + " -> error: " + err.Error() + "; " + factString(stderr.String(), 200) + "\n")
+				} else {
+					output.WriteString("$ " + command + " -> ok\n")
+				}
+			}
+			if err != nil {
+				failed = true
+				break
+			}
+		}
+		status := "completed"
+		if failed {
+			status = "failed"
+		}
+		results = append(results, fixResult{ID: fix.ID, Status: status, Output: factString(output.String(), 1900)})
+	}
+	return results
 }

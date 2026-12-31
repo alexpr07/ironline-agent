@@ -199,6 +199,7 @@ func run(ctx context.Context, cfg config) error {
 	files := make(chan fileFinding, 16)
 	postures := make(chan securityPosture, 1)
 	auditReports := make(chan *auditReport, 1)
+	fixResults := make(chan fixResult, 4)
 	access := &wafLog{}
 	hunter := &hunterState{siteRoots: cfg.siteRoots}
 	hunterPath := filepath.Join(filepath.Dir(quarantineDir), "hunter.json")
@@ -230,11 +231,12 @@ func run(ctx context.Context, cfg config) error {
 		func() *advisorPolicy { return guard.current().advisor },
 		func() []listeningPort { ports, _ := snapshotListeners("/proc", os.Readlink); return ports },
 		cfg.scanPaths,
-		agentVersion, auditReports)
+		agentVersion, auditReports, fixResults)
 	go func() {
 		var findings []fileFinding
 		var posture *securityPosture
 		var pendingAudit *auditReport
+		pendingFixes := []fixResult{}
 		var submittedAuditUUID string
 		wafPending := make(map[string]wafPendingEvent)
 		var listenerTrack listenerTracker
@@ -246,6 +248,10 @@ func run(ctx context.Context, cfg config) error {
 				posture = &snapshot
 			case scanReport := <-auditReports:
 				pendingAudit = scanReport
+			case fixResult := <-fixResults:
+				if len(pendingFixes) < 4 {
+					pendingFixes = append(pendingFixes, fixResult)
+				}
 			case first := <-files:
 				match := slices.IndexFunc(findings, func(item fileFinding) bool { return item.Path == first.Path && item.Hash == first.Hash })
 				if match >= 0 {
@@ -281,6 +287,9 @@ func run(ctx context.Context, cfg config) error {
 					if pendingAudit != nil && pendingAudit.ScanUUID != submittedAuditUUID {
 						data.Audit = pendingAudit
 					}
+					if len(pendingFixes) > 0 {
+						data.FixResults = pendingFixes
+					}
 					data.Posture = posture
 					if malwareMode(guard.current()) != "off" {
 						data.Malware = findings[:min(len(findings), 6)]
@@ -297,6 +306,9 @@ func run(ctx context.Context, cfg config) error {
 				} else {
 					if data.Audit != nil {
 						submittedAuditUUID = data.Audit.ScanUUID
+					}
+					if data.FixResults != nil {
+						pendingFixes = []fixResult{}
 					}
 					if err := critical.acknowledge(data.Integrity[:criticalCount]); err != nil {
 						log.Print("could not persist critical directory acknowledgement")
